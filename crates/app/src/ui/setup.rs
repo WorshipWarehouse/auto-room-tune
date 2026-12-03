@@ -44,7 +44,11 @@ impl AutoEqApp {
             1 => self.setup_mic(ui),
             _ => self.setup_target(ui),
         }
-        self.setup_advanced(ui);
+        // Target owns its routing/GEQ/target panel; the other steps expose the
+        // test-noise and measurement panel. Keep one advanced surface per screen.
+        if self.setup_step.min(2) != 2 {
+            self.setup_advanced(ui);
+        }
     }
 
     fn setup_step_tabs(&mut self, ui: &mut egui::Ui) {
