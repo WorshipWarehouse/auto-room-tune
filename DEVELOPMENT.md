@@ -12,7 +12,7 @@ Last verified: 2026-12-03. Rust 1.98.1, macOS, workspace at `wing-autoeq/`.
 | 4. Target curves | Complete | Built-in flat, numeric and drag editing, CSV import/export, save/duplicate/delete, persistence. Drag interaction not manually exercised. |
 | 5. GEQ integration | Implemented, hardware-unverified | 31-band read/model/quantise; verified writes, snapshot, rollback. Exact filter coefficients remain an assumption. |
 | 6. AutoEQ | Implemented, hardware-unverified | Measurement → target → constrained solve → review → confirmed apply → re-measure path exists end to end in code. No acoustic loop test. |
-| 7. Final application | Partial | UI, persistence and error handling in place. No `.app` packaging/signing/notarisation and no hardware or visual QA. |
+| 7. Final application | Partial | UI, persistence, error handling and an ad-hoc-signed arm64 `.app` in `outputs/`. No Developer ID signing/notarisation, Windows build, or hardware/visual QA. |
 
 ## Verified results
 
@@ -158,6 +158,13 @@ access is required except the local WING connection.
   framework or cross-version schema negotiation yet.
 - **No automatic console-model detection.** The WING protocol exposes console
   name, firmware and serial; model is left as `None`.
-- **Microphone permission** depends on how the binary is launched. Running from a
-  terminal can produce inconsistent macOS TCC attribution compared with a signed
-  `.app`; packaging is still pending.
+- **The bundled app is ad-hoc signed, not notarised.** Gatekeeper rejects the
+  signature for distribution (`spctl` exits 3); a downloaded copy needs Developer
+  ID signing and notarisation. The local `outputs/WING AutoEQ.app` has no
+  quarantine flag and launches, but a downloaded copy may require right-click →
+  Open or removing `com.apple.quarantine` first.
+- **Microphone permission** is requested under the bundle identifier
+  `com.worshipwarehouse.wing-autoeq`; the bundle includes
+  `NSMicrophoneUsageDescription`. Running the raw binary from a terminal can
+  produce inconsistent macOS TCC attribution compared with launching the
+  `.app`.

@@ -69,6 +69,11 @@ Run the test suite:
 cargo test --workspace
 ```
 
+A prebuilt macOS arm64 bundle is available at
+`outputs/WING AutoEQ.app`. It is ad-hoc signed, not notarised: the local copy
+launches directly, but a copy downloaded from GitHub may need right-click →
+Open (or removal of `com.apple.quarantine`) before Gatekeeper allows it.
+
 ## Using it
 
 1. Open **Connection**, scan or enter the WING's IP address, and connect. The
