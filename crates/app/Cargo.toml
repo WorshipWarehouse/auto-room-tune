@@ -1,0 +1,28 @@
+[package]
+name = "wing-autoeq"
+description = "WING AutoEQ desktop application"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "wing-autoeq"
+path = "src/main.rs"
+
+[dependencies]
+audio-engine.workspace = true
+measurement.workspace = true
+target-curves.workspace = true
+geq.workspace = true
+optimizer.workspace = true
+wing-controller.workspace = true
+storage.workspace = true
+anyhow.workspace = true
+eframe.workspace = true
+egui.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+time.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true

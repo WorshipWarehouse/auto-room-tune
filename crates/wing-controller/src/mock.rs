@@ -1,0 +1,308 @@
+//! A fake console for tests. It is compiled only under `cfg(test)` so mock
+//! values can never be mistaken for live hardware data.
+
+use std::collections::HashMap;
+
+use geq::BAND_PARAMS;
+
+use crate::transport::{DiscoveredConsole, NodeDefInfo, NodeKind, NodeValue, WingTransport};
+use crate::WingError;
+
+pub struct MockTransport {
+    connected: bool,
+    values: HashMap<i32, NodeValue>,
+    names: HashMap<String, i32>,
+    defs: HashMap<i32, NodeDefInfo>,
+    children: HashMap<i32, Vec<NodeDefInfo>>,
+    next_id: i32,
+    pub writes: Vec<(i32, NodeValue)>,
+    /// Return a deliberately wrong value for the read-back that follows a
+    /// write of this id. Reads before the write are unaffected.
+    fail_after_write: Option<i32>,
+    pending_readback_failure: Option<i32>,
+    scanned: Vec<DiscoveredConsole>,
+}
+
+impl Default for MockTransport {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl MockTransport {
+    pub fn new() -> Self {
+        Self {
+            connected: false,
+            values: HashMap::new(),
+            names: HashMap::new(),
+            defs: HashMap::new(),
+            children: HashMap::new(),
+            next_id: 1000,
+            writes: Vec::new(),
+            fail_after_write: None,
+            pending_readback_failure: None,
+            scanned: Vec::new(),
+        }
+    }
+
+    /// A small but structurally faithful console: two GEQ FX slots, channels,
+    /// aux, bus, main and matrix strips, and both oscillators.
+    pub fn standard() -> Self {
+        let mut m = Self::new();
+        m.scanned = vec![DiscoveredConsole {
+            ip: "192.0.2.10".into(),
+            name: "FOH".into(),
+            model: "WING Compact".into(),
+            serial: "TEST-0001".into(),
+            firmware: "3.0.5".into(),
+        }];
+        let ident = m.add_node("/$syscfg/consolename", NodeValue::Text("FOH WING".into()));
+        let _ = ident;
+        m.add_node("/$syscfg/$firmware", NodeValue::Text("3.0.5".into()));
+        m.add_node("/$syscfg/$serial", NodeValue::Text("TEST-0001".into()));
+
+        for (n, name, fx, on) in [
+            (1u8, "Lead Vocal", Some(1u8), true),
+            (2, "Spare", None, false),
+            (3, "OSC Feed", None, false),
+        ] {
+            m.add_node(&format!("/ch/{n}/name"), NodeValue::Text(name.into()));
+            m.add_node(
+                &format!("/ch/{n}/preins/ins"),
+                NodeValue::Text("NONE".into()),
+            );
+            m.add_node(&format!("/ch/{n}/preins/on"), NodeValue::Integer(0));
+            let token = fx
+                .map(|s| format!("FX{s}"))
+                .unwrap_or_else(|| "NONE".into());
+            m.add_node(&format!("/ch/{n}/postins/ins"), NodeValue::Text(token));
+            m.add_node(
+                &format!("/ch/{n}/postins/on"),
+                NodeValue::Integer(i32::from(on)),
+            );
+            m.add_node(
+                &format!("/ch/{n}/postins/mode"),
+                NodeValue::Text("FX".into()),
+            );
+        }
+        m.add_node("/ch/3/in/conn/grp", NodeValue::Text("OSC".into()));
+
+        m.add_node("/aux/1/name", NodeValue::Text("Monitors".into()));
+        m.add_node("/aux/1/preins/ins", NodeValue::Text("NONE".into()));
+        m.add_node("/aux/1/preins/on", NodeValue::Integer(0));
+        m.add_node("/aux/1/postins/ins", NodeValue::Text("NONE".into()));
+        m.add_node("/aux/1/postins/on", NodeValue::Integer(0));
+
+        m.add_node("/bus/1/name", NodeValue::Text("Main PA".into()));
+        m.add_node("/bus/1/preins/ins", NodeValue::Text("NONE".into()));
+        m.add_node("/bus/1/preins/on", NodeValue::Integer(0));
+        m.add_node("/bus/1/postins/ins", NodeValue::Text("FX2".into()));
+        m.add_node("/bus/1/postins/on", NodeValue::Integer(1));
+
+        m.add_node("/main/1/name", NodeValue::Text("Main L/R".into()));
+        m.add_node("/main/1/postins/ins", NodeValue::Text("NONE".into()));
+        m.add_node("/main/1/postins/on", NodeValue::Integer(0));
+
+        m.add_node("/mtx/1/name", NodeValue::Text("Delay".into()));
+        m.add_node("/mtx/1/postins/ins", NodeValue::Text("NONE".into()));
+        m.add_node("/mtx/1/postins/on", NodeValue::Integer(0));
+
+        for slot in 1..=16u8 {
+            let model = if slot <= 2 { "GEQ" } else { "NONE" };
+            let mdl = m.add_node(&format!("/fx/{slot}/mdl"), NodeValue::Text(model.into()));
+            if model == "GEQ" {
+                m.add_geq(mdl, slot);
+            }
+        }
+
+        for n in 1..=2u8 {
+            m.add_node(
+                &format!("/io/in/OSC/{n}/osc/mode"),
+                NodeValue::Text("PINK".into()),
+            );
+            m.add_node(&format!("/io/in/OSC/{n}/osc/f"), NodeValue::Float(1000.0));
+            m.add_node(&format!("/io/in/OSC/{n}/osc/lvl"), NodeValue::Float(-20.0));
+            m.add_node(&format!("/io/in/OSC/{n}/mute"), NodeValue::Integer(0));
+            m.add_node(&format!("/io/in/OSC/{n}/mode"), NodeValue::Text("M".into()));
+        }
+        m
+    }
+
+    fn add_geq(&mut self, mdl_id: i32, slot: u8) {
+        let slot_id = 900 + slot as i32;
+        let group_id = 500 + slot as i32 * 100;
+        let type_id = group_id + 1;
+        let trim_id = group_id + 2;
+        let base_band = group_id + 10;
+
+        self.add_def(NodeDefInfo {
+            id: mdl_id,
+            parent_id: slot_id,
+            name: "mdl".into(),
+            long_name: "MODEL".into(),
+            kind: NodeKind::Enum,
+            read_only: false,
+            min: None,
+            max: None,
+            steps: None,
+            items: vec!["NONE".into(), "GEQ".into()],
+        });
+        self.add_def(NodeDefInfo {
+            id: group_id,
+            parent_id: slot_id,
+            name: "GEQ".into(),
+            long_name: "GRAPHIC EQ".into(),
+            kind: NodeKind::Node,
+            read_only: false,
+            min: None,
+            max: None,
+            steps: None,
+            items: vec![],
+        });
+        self.add_def(NodeDefInfo {
+            id: type_id,
+            parent_id: group_id,
+            name: "type".into(),
+            long_name: "TYPE".into(),
+            kind: NodeKind::Enum,
+            read_only: false,
+            min: None,
+            max: None,
+            steps: None,
+            items: vec!["STD".into(), "TRU".into()],
+        });
+        self.add_def(NodeDefInfo {
+            id: trim_id,
+            parent_id: group_id,
+            name: "TRIM".into(),
+            long_name: "TRIM".into(),
+            kind: NodeKind::Float,
+            read_only: false,
+            min: Some(-15.0),
+            max: Some(15.0),
+            steps: Some(121),
+            items: vec![],
+        });
+        self.values.insert(type_id, NodeValue::Text("STD".into()));
+        self.values.insert(trim_id, NodeValue::Float(0.0));
+        for (i, param) in BAND_PARAMS.iter().enumerate() {
+            let id = base_band + i as i32;
+            self.add_def(NodeDefInfo {
+                id,
+                parent_id: group_id,
+                name: (*param).into(),
+                long_name: param.to_ascii_uppercase(),
+                kind: NodeKind::Float,
+                read_only: false,
+                min: Some(-15.0),
+                max: Some(15.0),
+                steps: Some(121),
+                items: vec![],
+            });
+            self.values.insert(id, NodeValue::Float(0.0));
+        }
+    }
+
+    fn add_node(&mut self, path: &str, value: NodeValue) -> i32 {
+        let id = self.next_id;
+        self.next_id += 1;
+        self.names.insert(path.to_string(), id);
+        self.values.insert(id, value);
+        id
+    }
+
+    fn add_def(&mut self, def: NodeDefInfo) {
+        self.children
+            .entry(def.parent_id)
+            .or_default()
+            .push(def.clone());
+        self.defs.insert(def.id, def);
+    }
+
+    pub fn set(&mut self, path: &str, value: NodeValue) {
+        let id = self.names[path];
+        self.values.insert(id, value);
+    }
+
+    pub fn band_id(&self, slot: u8, band: usize) -> i32 {
+        let group_id = 500 + slot as i32 * 100;
+        group_id + 10 + band as i32
+    }
+
+    pub fn fail_readback_after_write(&mut self, id: i32) {
+        self.fail_after_write = Some(id);
+    }
+}
+
+impl WingTransport for MockTransport {
+    fn scan(&mut self) -> Result<Vec<DiscoveredConsole>, WingError> {
+        Ok(self.scanned.clone())
+    }
+
+    fn connect(&mut self, _host: &str) -> Result<(), WingError> {
+        self.connected = true;
+        Ok(())
+    }
+
+    fn disconnect(&mut self) {
+        self.connected = false;
+    }
+
+    fn is_connected(&self) -> bool {
+        self.connected
+    }
+
+    fn node_id(&self, path: &str) -> Option<i32> {
+        self.names.get(path).copied()
+    }
+
+    fn read_definition(&mut self, id: i32) -> Result<NodeDefInfo, WingError> {
+        self.defs
+            .get(&id)
+            .cloned()
+            .ok_or(WingError::UnknownPath(id.to_string()))
+    }
+
+    fn read_children(&mut self, parent_id: i32) -> Result<Vec<NodeDefInfo>, WingError> {
+        Ok(self.children.get(&parent_id).cloned().unwrap_or_default())
+    }
+
+    fn read_value(&mut self, id: i32) -> Result<NodeValue, WingError> {
+        if self.pending_readback_failure == Some(id) {
+            self.pending_readback_failure = None;
+            let value = self
+                .values
+                .get(&id)
+                .cloned()
+                .unwrap_or(NodeValue::Float(0.0));
+            return Ok(match value {
+                NodeValue::Float(v) => NodeValue::Float(v + 0.75),
+                NodeValue::Integer(v) => NodeValue::Integer(v + 1),
+                NodeValue::Text(v) => NodeValue::Text(format!("{v}-stale")),
+            });
+        }
+        self.values.get(&id).cloned().ok_or(WingError::NotFound)
+    }
+
+    fn write_float(&mut self, id: i32, value: f64) -> Result<(), WingError> {
+        self.writes.push((id, NodeValue::Float(value)));
+        self.values.insert(id, NodeValue::Float(value));
+        if self.fail_after_write == Some(id) {
+            self.fail_after_write = None;
+            self.pending_readback_failure = Some(id);
+        }
+        Ok(())
+    }
+
+    fn write_string(&mut self, id: i32, value: &str) -> Result<(), WingError> {
+        self.writes.push((id, NodeValue::Text(value.to_string())));
+        self.values.insert(id, NodeValue::Text(value.to_string()));
+        Ok(())
+    }
+
+    fn write_int(&mut self, id: i32, value: i32) -> Result<(), WingError> {
+        self.writes.push((id, NodeValue::Integer(value)));
+        self.values.insert(id, NodeValue::Integer(value));
+        Ok(())
+    }
+}

@@ -1,0 +1,278 @@
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use super::*;
+use geq::{GeqState, GeqType};
+use measurement::{FrequencyResponse, MeasurementConfig, QualityReport, ResponsePoint};
+
+static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new() -> Self {
+        // Tests run in parallel inside one process. A timestamp alone can be
+        // identical for two tests starting in the same clock tick, which makes
+        // them share a directory and corrupt each other's assertions.
+        let unique = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "wing-autoeq-storage-{}-{}-{}",
+            std::process::id(),
+            OffsetDateTime::now_utc().unix_timestamp_nanos(),
+            unique
+        ));
+        fs::create_dir_all(&path).unwrap();
+        Self(path)
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn storage() -> (TempDir, Storage) {
+    let dir = TempDir::new();
+    let storage = Storage::open(&dir.0).unwrap();
+    (dir, storage)
+}
+
+fn flat_response() -> FrequencyResponse {
+    FrequencyResponse::new(vec![
+        ResponsePoint {
+            frequency_hz: 20.0,
+            gain_db: 0.0,
+        },
+        ResponsePoint {
+            frequency_hz: 20_000.0,
+            gain_db: 0.0,
+        },
+    ])
+    .unwrap()
+}
+
+fn measurement() -> MeasurementResult {
+    MeasurementResult {
+        response: flat_response(),
+        absolute: flat_response(),
+        quality: QualityReport::default(),
+        duration_s: 8.0,
+        sample_rate: 48_000,
+        fft_size: 16_384,
+        config: MeasurementConfig::default(),
+        captured_epoch_s: 1_700_000_000,
+        calibration: None,
+    }
+}
+
+#[test]
+fn settings_default_when_missing_and_round_trip() {
+    let (_dir, s) = storage();
+    let defaults = s.load_settings().unwrap();
+    assert_eq!(defaults.averaging_seconds, 8.0);
+
+    let mut settings = defaults.clone();
+    settings.wing_host = "192.0.2.55".into();
+    settings.optimization.max_boost_db = 2.5;
+    settings.destination = Some(Destination::new(wing_controller::StripKind::Bus, 3));
+    s.save_settings(&settings).unwrap();
+
+    let loaded = s.load_settings().unwrap();
+    assert_eq!(loaded.wing_host, "192.0.2.55");
+    assert_eq!(loaded.optimization.max_boost_db, 2.5);
+    assert_eq!(loaded.destination.unwrap().index, 3);
+}
+
+#[test]
+fn partial_settings_file_keeps_safe_defaults() {
+    let (_dir, s) = storage();
+    fs::write(
+        s.root().join("settings.json"),
+        br#"{"wing_host":"10.0.0.9"}"#,
+    )
+    .unwrap();
+    let loaded = s.load_settings().unwrap();
+    assert_eq!(loaded.wing_host, "10.0.0.9");
+    assert_eq!(loaded.insert_point, InsertPoint::Post);
+    assert_eq!(loaded.optimization.max_cut_db, -6.0);
+}
+
+#[test]
+fn curves_save_list_and_delete() {
+    let (_dir, s) = storage();
+    let curve = TargetCurve::new(
+        "House",
+        vec![
+            target_curves::TargetPoint::new(20.0, 4.0),
+            target_curves::TargetPoint::new(1000.0, 0.0),
+            target_curves::TargetPoint::new(20_000.0, -2.0),
+        ],
+    )
+    .unwrap();
+    let saved = SavedCurve::new(curve);
+    let path = s.save_curve(&saved).unwrap();
+    assert!(path.exists());
+
+    let listed = s.list_curves().unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].curve.name, "House");
+    assert_eq!(listed[0].id, saved.id);
+
+    s.delete_curve(&saved.id).unwrap();
+    assert!(s.list_curves().unwrap().is_empty());
+    assert!(matches!(
+        s.delete_curve(&saved.id).unwrap_err(),
+        StorageError::NotFound(_)
+    ));
+}
+
+#[test]
+fn curve_ids_are_unique_even_for_the_same_name() {
+    let a = SavedCurve::new(TargetCurve::flat());
+    let b = SavedCurve::new(TargetCurve::flat());
+    assert_ne!(a.id, b.id);
+}
+
+#[test]
+fn invalid_ids_cannot_escape_the_directory() {
+    let (_dir, s) = storage();
+    let mut curve = SavedCurve::new(TargetCurve::flat());
+    curve.id = "../evil".into();
+    assert!(matches!(
+        s.save_curve(&curve).unwrap_err(),
+        StorageError::InvalidId(_)
+    ));
+    assert!(matches!(
+        s.delete_curve("../settings").unwrap_err(),
+        StorageError::InvalidId(_)
+    ));
+}
+
+#[test]
+fn snapshots_round_trip() {
+    let (_dir, s) = storage();
+    let mut state = GeqState::flat(GeqType::TrueCurve);
+    state.gains_db[17] = -2.25;
+    state.trim_db = -1.0;
+    let mut snap = GeqSnapshot::new(
+        3,
+        state.clone(),
+        Some(Destination::new(wing_controller::StripKind::Channel, 7)),
+        Some(InsertPoint::Post),
+        "before AutoEQ",
+    );
+    snap.console = Some(ConsoleIdentity {
+        host: "192.0.2.10".into(),
+        name: "FOH".into(),
+        firmware: "3.0.5".into(),
+        serial: "X".into(),
+        model: Some("WING Compact".into()),
+    });
+    s.save_snapshot(&snap).unwrap();
+
+    let listed = s.list_snapshots().unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].state, state);
+    assert_eq!(listed[0].slot, 3);
+    assert_eq!(listed[0].note, "before AutoEQ");
+    assert_eq!(listed[0].console.as_ref().unwrap().name, "FOH");
+}
+
+#[test]
+fn measurements_round_trip_with_target_and_geq() {
+    let (_dir, s) = storage();
+    let mut saved = SavedMeasurement::new("Pre-EQ", measurement());
+    saved.target = Some(TargetCurve::flat());
+    saved.slot = Some(2);
+    saved.destination = Some(Destination::new(wing_controller::StripKind::Bus, 1));
+    saved.geq = Some(GeqState::default());
+    s.save_measurement(&saved).unwrap();
+
+    let listed = s.list_measurements().unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].label, "Pre-EQ");
+    assert_eq!(listed[0].measurement.sample_rate, 48_000);
+    assert_eq!(listed[0].slot, Some(2));
+    assert!(listed[0].target.is_some());
+}
+
+#[test]
+fn results_round_trip() {
+    let (_dir, s) = storage();
+    let mut result = SavedResult::new(4, "Flat");
+    result.before.gains_db[0] = 1.0;
+    result.proposed.gains_db[0] = -2.0;
+    result.measured.push(ResponsePoint {
+        frequency_hz: 100.0,
+        gain_db: 3.0,
+    });
+    result.target.push(ResponsePoint {
+        frequency_hz: 100.0,
+        gain_db: 0.0,
+    });
+    result.predicted.push(ResponsePoint {
+        frequency_hz: 100.0,
+        gain_db: 1.0,
+    });
+    result.rms_before_db = 2.0;
+    result.rms_after_db = 0.5;
+    result.applied = true;
+    s.save_result(&result).unwrap();
+
+    let listed = s.list_results().unwrap();
+    assert_eq!(listed.len(), 1);
+    assert!(listed[0].applied);
+    assert_eq!(listed[0].slot, 4);
+    assert_eq!(listed[0].proposed.gains_db[0], -2.0);
+}
+
+#[test]
+fn corrupt_file_is_reported_with_its_path() {
+    let (_dir, s) = storage();
+    fs::write(s.root().join("curves").join("broken.json"), b"{not json").unwrap();
+    match s.list_curves().unwrap_err() {
+        StorageError::Json { path, .. } => assert!(path.ends_with("broken.json")),
+        other => panic!("unexpected {other:?}"),
+    }
+}
+
+#[test]
+fn writes_are_atomic_and_overwrite() {
+    let (_dir, s) = storage();
+    let mut curve = SavedCurve::new(TargetCurve::flat());
+    s.save_curve(&curve).unwrap();
+    curve.curve = TargetCurve::new(
+        "Changed",
+        vec![
+            target_curves::TargetPoint::new(20.0, 1.0),
+            target_curves::TargetPoint::new(20_000.0, 1.0),
+        ],
+    )
+    .unwrap();
+    s.save_curve(&curve).unwrap();
+
+    let listed = s.list_curves().unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].curve.name, "Changed");
+    let leftovers: Vec<_> = fs::read_dir(s.root().join("curves"))
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.path().extension().and_then(|e| e.to_str()) == Some("tmp"))
+        .collect();
+    assert!(leftovers.is_empty());
+}
+
+#[test]
+fn lists_are_newest_first() {
+    let (_dir, s) = storage();
+    for (name, created) in [("Old", 100), ("New", 200)] {
+        let mut curve = SavedCurve::new(TargetCurve::flat());
+        curve.id = format!("curve-{name}");
+        curve.created_epoch_s = created;
+        curve.curve.name = name.into();
+        s.save_curve(&curve).unwrap();
+    }
+    let listed = s.list_curves().unwrap();
+    assert_eq!(listed[0].curve.name, "New");
+    assert_eq!(listed[1].curve.name, "Old");
+}

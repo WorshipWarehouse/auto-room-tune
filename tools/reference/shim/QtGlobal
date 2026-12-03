@@ -1,0 +1,8 @@
+// Minimal stand-in for Qt's global typedefs so the production DSP header can be
+// compiled without Qt for reference-fixture generation only.
+#pragma once
+
+#include <cstdint>
+
+using qint64 = long long;
+using quint64 = unsigned long long;

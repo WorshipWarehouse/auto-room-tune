@@ -1,0 +1,15 @@
+[package]
+name = "optimizer"
+description = "Constrained AutoEQ correction solver"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+measurement.workspace = true
+geq.workspace = true
+target-curves.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+tracing.workspace = true

@@ -1,0 +1,1009 @@
+//! Safe, read-only-first Behringer WING access.
+//!
+//! Protocol facts used here come from the WING Remote Protocols document and
+//! libwing's property map (firmware 3.0.x). Two consequences shape the design:
+//!
+//! * The console's property tree is dynamic. libwing's bundled map was captured
+//!   with no FX model loaded, so it knows `/fx/1/mdl` but not the GEQ band
+//!   parameters. The controller discovers the *actual* children of the loaded
+//!   FX slot with `request_node_definition` (a read-only request) and maps the
+//!   band names it finds. It never guesses ids and never rewrites the model to
+//!   make properties appear.
+//! * Writes are gated. Nothing in this crate changes the console until the
+//!   caller calls `set_writes_enabled(true)` after an explicit confirmation.
+//!   Applying a GEQ also verifies the insert assignment first, reads the
+//!   current state for rollback, verifies every band read-back, and restores
+//!   the previous values if a write cannot be confirmed.
+
+mod transport;
+
+pub use transport::{
+    DiscoveredConsole, LibwingTransport, NodeDefInfo, NodeKind, NodeValue, WingTransport,
+};
+
+#[cfg(test)]
+mod mock;
+#[cfg(test)]
+mod tests;
+
+use std::collections::HashMap;
+
+use geq::{
+    band_label, quantize_gain, GeqState, GeqType, BAND_COUNT, BAND_PARAMS, GAIN_STEP_DB,
+    MAX_GAIN_DB, MIN_GAIN_DB,
+};
+use serde::{Deserialize, Serialize};
+
+/// The WING Compact exposes 40 channels; a full WING can expose 48. Probe the
+/// larger number and skip strips the property map does not know.
+pub const CHANNEL_PROBE_MAX: u8 = 48;
+pub const FX_SLOT_COUNT: u8 = 16;
+const READ_TOLERANCE_DB: f64 = 0.13;
+
+#[derive(Debug, thiserror::Error)]
+pub enum WingError {
+    #[error("not connected to a WING")]
+    NotConnected,
+    #[error("console transport error: {0}")]
+    Transport(String),
+    #[error("the console did not answer in time")]
+    Timeout,
+    #[error("the console does not expose {0}")]
+    UnknownPath(String),
+    #[error("the requested node was not found")]
+    NotFound,
+    #[error("writes are disabled; confirm the change before enabling them")]
+    WritesDisabled,
+    #[error("{destination} does not have {point} insert set to FX{slot}")]
+    InsertNotAssigned {
+        destination: String,
+        point: InsertPoint,
+        slot: u8,
+    },
+    #[error("{destination} has its {point} insert bypassed")]
+    InsertBypassed {
+        destination: String,
+        point: InsertPoint,
+    },
+    #[error("FX{slot} is not a WING 31-band GEQ ({reason})")]
+    GeqUnavailable { slot: u8, reason: String },
+    #[error("changing a GEQ between STD and TRUE CURVE is not part of AutoEQ")]
+    KindChangeUnsupported,
+    #[error("the GEQ changed on the console after it was read; read it again")]
+    StateChanged,
+    #[error("write verification failed for {parameter}: wrote {wrote:.3}, read {read:.3}")]
+    WriteVerification {
+        parameter: String,
+        wrote: f64,
+        read: f64,
+    },
+    #[error("write verification failed for {parameter}: wrote {wrote:?}, read {read:?}")]
+    WriteVerificationText {
+        parameter: String,
+        wrote: String,
+        read: String,
+    },
+    #[error("write failed for {parameter}: {message}; rollback: {rollback}")]
+    WriteFailed {
+        parameter: String,
+        message: String,
+        rollback: String,
+    },
+    #[error("invalid value: {0}")]
+    InvalidValue(String),
+    #[error("could not restore the previous GEQ: {0}")]
+    RollbackFailed(String),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum InsertPoint {
+    Pre,
+    Post,
+}
+
+impl InsertPoint {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            InsertPoint::Pre => "pre",
+            InsertPoint::Post => "post",
+        }
+    }
+}
+
+impl std::fmt::Display for InsertPoint {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum StripKind {
+    Channel,
+    Aux,
+    Bus,
+    Main,
+    Matrix,
+}
+
+impl StripKind {
+    pub fn prefix(self) -> &'static str {
+        match self {
+            StripKind::Channel => "ch",
+            StripKind::Aux => "aux",
+            StripKind::Bus => "bus",
+            StripKind::Main => "main",
+            StripKind::Matrix => "mtx",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            StripKind::Channel => "Channel",
+            StripKind::Aux => "Aux",
+            StripKind::Bus => "Bus",
+            StripKind::Main => "Main",
+            StripKind::Matrix => "Matrix",
+        }
+    }
+
+    pub fn max_index(self) -> u8 {
+        match self {
+            StripKind::Channel => CHANNEL_PROBE_MAX,
+            StripKind::Aux => 8,
+            StripKind::Bus => 16,
+            StripKind::Main => 4,
+            StripKind::Matrix => 8,
+        }
+    }
+
+    pub fn all() -> [StripKind; 5] {
+        [
+            StripKind::Channel,
+            StripKind::Aux,
+            StripKind::Bus,
+            StripKind::Main,
+            StripKind::Matrix,
+        ]
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct Destination {
+    pub kind: StripKind,
+    pub index: u8,
+}
+
+impl Destination {
+    pub fn new(kind: StripKind, index: u8) -> Self {
+        Self { kind, index }
+    }
+
+    pub fn prefix_path(&self) -> String {
+        format!("/{}/{}", self.kind.prefix(), self.index)
+    }
+}
+
+impl std::fmt::Display for Destination {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} {}", self.kind.label(), self.index)
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct InsertInfo {
+    pub fx: Option<u8>,
+    pub on: bool,
+    pub mode: Option<String>,
+}
+
+impl InsertInfo {
+    pub fn is_active_on(&self, slot: u8) -> bool {
+        self.fx == Some(slot) && self.on
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct StripInfo {
+    pub destination: Destination,
+    pub name: String,
+    pub pre: InsertInfo,
+    pub post: InsertInfo,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConsoleIdentity {
+    pub host: String,
+    pub name: String,
+    pub firmware: String,
+    pub serial: String,
+    pub model: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GeqSlot {
+    pub slot: u8,
+    pub model: String,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct OscillatorState {
+    pub index: u8,
+    pub mode: String,
+    pub frequency_hz: f64,
+    pub level_db: f64,
+    pub muted: bool,
+    pub channel_mode: String,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct GeqWriteReceipt {
+    pub slot: u8,
+    pub before: GeqState,
+    pub after: GeqState,
+    pub bands_written: Vec<usize>,
+    pub destination: Destination,
+    pub point: InsertPoint,
+}
+
+#[derive(Clone, Debug)]
+struct GeqNodes {
+    band_ids: [i32; BAND_COUNT],
+    type_id: i32,
+    trim_id: Option<i32>,
+}
+
+pub struct WingController<T: WingTransport> {
+    transport: T,
+    writes_enabled: bool,
+    identity: Option<ConsoleIdentity>,
+    inventory: Option<Vec<StripInfo>>,
+    geq_nodes: HashMap<u8, GeqNodes>,
+}
+
+impl<T: WingTransport> WingController<T> {
+    pub fn new(transport: T) -> Self {
+        Self {
+            transport,
+            writes_enabled: false,
+            identity: None,
+            inventory: None,
+            geq_nodes: HashMap::new(),
+        }
+    }
+
+    pub fn transport_mut(&mut self) -> &mut T {
+        &mut self.transport
+    }
+
+    pub fn scan_consoles(&mut self) -> Result<Vec<DiscoveredConsole>, WingError> {
+        self.transport.scan()
+    }
+
+    pub fn is_connected(&self) -> bool {
+        self.transport.is_connected()
+    }
+
+    pub fn identity(&self) -> Option<&ConsoleIdentity> {
+        self.identity.as_ref()
+    }
+
+    pub fn connect(&mut self, host: &str) -> Result<ConsoleIdentity, WingError> {
+        self.transport.connect(host)?;
+        self.writes_enabled = false;
+        self.inventory = None;
+        self.geq_nodes.clear();
+        let name = self
+            .read_string("/$syscfg/consolename")
+            .unwrap_or_else(|_| "WING".into());
+        let firmware = self
+            .read_string("/$syscfg/$firmware")
+            .unwrap_or_else(|_| "unknown".into());
+        let serial = self
+            .read_string("/$syscfg/$serial")
+            .unwrap_or_else(|_| "unknown".into());
+        let identity = ConsoleIdentity {
+            host: host.to_string(),
+            name,
+            firmware,
+            serial,
+            model: None,
+        };
+        self.identity = Some(identity.clone());
+        Ok(identity)
+    }
+
+    pub fn adopt_discovery(&mut self, discovered: &DiscoveredConsole) {
+        if let Some(identity) = &mut self.identity {
+            identity.model = Some(discovered.model.clone());
+            if discovered.name != "-" && !discovered.name.is_empty() {
+                identity.name = discovered.name.clone();
+            }
+        }
+    }
+
+    pub fn disconnect(&mut self) {
+        self.transport.disconnect();
+        self.identity = None;
+        self.inventory = None;
+        self.geq_nodes.clear();
+        self.writes_enabled = false;
+    }
+
+    /// True after the caller has explicitly confirmed that writes are allowed.
+    pub fn writes_enabled(&self) -> bool {
+        self.writes_enabled
+    }
+
+    pub fn set_writes_enabled(&mut self, enabled: bool) {
+        self.writes_enabled = enabled;
+    }
+
+    pub fn ping(&mut self) -> Result<(), WingError> {
+        self.read_string("/$syscfg/consolename").map(|_| ())
+    }
+
+    // ----------------------------------------------------------------- paths
+
+    fn read_path(&mut self, path: &str) -> Result<NodeValue, WingError> {
+        let id = self
+            .transport
+            .node_id(path)
+            .ok_or_else(|| WingError::UnknownPath(path.to_string()))?;
+        self.transport.read_value(id)
+    }
+
+    fn read_optional(&mut self, path: &str) -> Result<Option<NodeValue>, WingError> {
+        let Some(id) = self.transport.node_id(path) else {
+            return Ok(None);
+        };
+        match self.transport.read_value(id) {
+            Ok(v) => Ok(Some(v)),
+            Err(WingError::UnknownPath(_)) | Err(WingError::NotFound) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    fn read_string(&mut self, path: &str) -> Result<String, WingError> {
+        let value = self.read_path(path)?;
+        match value {
+            NodeValue::Text(s) => Ok(s),
+            other => Ok(other.display()),
+        }
+    }
+
+    fn read_float(&mut self, path: &str) -> Result<f64, WingError> {
+        self.read_path(path)?
+            .as_f64()
+            .ok_or_else(|| WingError::InvalidValue(format!("{path} is not numeric")))
+    }
+
+    fn read_int(&mut self, path: &str) -> Result<i32, WingError> {
+        self.read_path(path)?
+            .as_i32()
+            .ok_or_else(|| WingError::InvalidValue(format!("{path} is not an integer")))
+    }
+
+    fn read_optional_int(&mut self, path: &str) -> Result<Option<i32>, WingError> {
+        Ok(self.read_optional(path)?.and_then(|v| v.as_i32()))
+    }
+
+    // ------------------------------------------------------------- inventory
+
+    pub fn inventory(&mut self) -> Result<Vec<StripInfo>, WingError> {
+        if let Some(cached) = &self.inventory {
+            return Ok(cached.clone());
+        }
+        let strips = self.read_inventory()?;
+        self.inventory = Some(strips.clone());
+        Ok(strips)
+    }
+
+    pub fn refresh_inventory(&mut self) -> Result<Vec<StripInfo>, WingError> {
+        self.inventory = None;
+        self.inventory()
+    }
+
+    fn read_inventory(&mut self) -> Result<Vec<StripInfo>, WingError> {
+        let mut strips = Vec::new();
+        for kind in StripKind::all() {
+            for index in 1..=kind.max_index() {
+                let dest = Destination::new(kind, index);
+                let name_path = format!("{}/name", dest.prefix_path());
+                if self.transport.node_id(&name_path).is_none() {
+                    continue;
+                }
+                let name = self.read_string(&name_path)?;
+                let pre = self.read_insert(&dest, InsertPoint::Pre)?;
+                let post = self.read_insert(&dest, InsertPoint::Post)?;
+                strips.push(StripInfo {
+                    destination: dest,
+                    name,
+                    pre,
+                    post,
+                });
+            }
+        }
+        Ok(strips)
+    }
+
+    fn read_insert(
+        &mut self,
+        dest: &Destination,
+        point: InsertPoint,
+    ) -> Result<InsertInfo, WingError> {
+        let base = format!("{}/{}ins", dest.prefix_path(), point.as_str());
+        let ins_path = format!("{base}/ins");
+        if self.transport.node_id(&ins_path).is_none() {
+            return Ok(InsertInfo::default());
+        }
+        let fx = parse_fx_token(&self.read_string(&ins_path)?);
+        let on = self.read_optional_int(&format!("{base}/on"))?.unwrap_or(0) != 0;
+        let mode = if point == InsertPoint::Post && dest.kind == StripKind::Channel {
+            self.read_optional(&format!("{base}/mode"))?
+                .map(|v| v.display())
+        } else {
+            None
+        };
+        Ok(InsertInfo { fx, on, mode })
+    }
+
+    pub fn destination_info(&self, dest: Destination) -> Option<&StripInfo> {
+        self.inventory
+            .as_ref()?
+            .iter()
+            .find(|s| s.destination == dest)
+    }
+
+    // ----------------------------------------------------------- GEQ access
+
+    pub fn list_geq_slots(&mut self) -> Result<Vec<GeqSlot>, WingError> {
+        let mut slots = Vec::new();
+        for slot in 1..=FX_SLOT_COUNT {
+            let path = format!("/fx/{slot}/mdl");
+            if self.transport.node_id(&path).is_none() {
+                continue;
+            }
+            let model = self.read_string(&path)?;
+            if is_geq_model(&model) {
+                slots.push(GeqSlot { slot, model });
+            }
+        }
+        Ok(slots)
+    }
+
+    fn ensure_geq_model(&mut self, slot: u8) -> Result<(), WingError> {
+        let model = self.read_string(&format!("/fx/{slot}/mdl"))?;
+        if !is_geq_model(&model) {
+            return Err(WingError::GeqUnavailable {
+                slot,
+                reason: format!("model is {model:?}"),
+            });
+        }
+        Ok(())
+    }
+
+    fn geq_nodes(&mut self, slot: u8) -> Result<GeqNodes, WingError> {
+        if let Some(nodes) = self.geq_nodes.get(&slot) {
+            return Ok(nodes.clone());
+        }
+        self.ensure_geq_model(slot)?;
+        let mdl_path = format!("/fx/{slot}/mdl");
+        let mdl_id = self
+            .transport
+            .node_id(&mdl_path)
+            .ok_or_else(|| WingError::UnknownPath(mdl_path.clone()))?;
+        let mdl_def = self.transport.read_definition(mdl_id)?;
+        let slot_id = mdl_def.parent_id;
+        let slot_children = self.transport.read_children(slot_id)?;
+        let group = slot_children.iter().find(|d| {
+            d.kind == NodeKind::Node
+                && (d.name.eq_ignore_ascii_case("geq")
+                    || d.long_name.to_ascii_uppercase().contains("GRAPHIC"))
+        });
+        let nodes = if let Some(group) = group {
+            self.transport.read_children(group.id)?
+        } else {
+            slot_children
+        };
+
+        let mut band_ids = [0i32; BAND_COUNT];
+        let mut missing: Vec<String> = Vec::new();
+        for (i, param) in BAND_PARAMS.iter().enumerate() {
+            let found = nodes.iter().find(|d| {
+                d.kind == NodeKind::Float
+                    && (d.name.eq_ignore_ascii_case(param)
+                        || d.long_name.eq_ignore_ascii_case(param))
+            });
+            match found {
+                Some(def) => band_ids[i] = def.id,
+                None => missing.push((*param).to_string()),
+            }
+        }
+        if !missing.is_empty() {
+            return Err(WingError::GeqUnavailable {
+                slot,
+                reason: format!(
+                    "the loaded GEQ did not expose band parameters (missing {})",
+                    missing.join(", ")
+                ),
+            });
+        }
+        let type_id = nodes
+            .iter()
+            .find(|d| d.kind == NodeKind::Enum && d.name.eq_ignore_ascii_case("type"))
+            .map(|d| d.id)
+            .ok_or_else(|| WingError::GeqUnavailable {
+                slot,
+                reason: "no GEQ type parameter".into(),
+            })?;
+        let trim_id = nodes
+            .iter()
+            .find(|d| d.kind == NodeKind::Float && d.name.eq_ignore_ascii_case("trim"))
+            .map(|d| d.id);
+        let result = GeqNodes {
+            band_ids,
+            type_id,
+            trim_id,
+        };
+        self.geq_nodes.insert(slot, result.clone());
+        Ok(result)
+    }
+
+    pub fn read_geq(&mut self, slot: u8) -> Result<GeqState, WingError> {
+        match self.read_geq_once(slot) {
+            Ok(state) => Ok(state),
+            Err(WingError::UnknownPath(_)) | Err(WingError::NotFound) => {
+                // The FX model may have changed since the ids were cached.
+                self.geq_nodes.remove(&slot);
+                self.read_geq_once(slot)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    fn read_geq_once(&mut self, slot: u8) -> Result<GeqState, WingError> {
+        let nodes = self.geq_nodes(slot)?;
+        let kind_token = self.transport.read_value(nodes.type_id)?.display();
+        let kind = GeqType::from_token(&kind_token).ok_or_else(|| WingError::GeqUnavailable {
+            slot,
+            reason: format!("unknown type {kind_token:?}"),
+        })?;
+        let mut gains = [0.0; BAND_COUNT];
+        for i in 0..BAND_COUNT {
+            let raw = self
+                .transport
+                .read_value(nodes.band_ids[i])?
+                .as_f64()
+                .ok_or_else(|| {
+                    WingError::InvalidValue(format!("GEQ band {} is not numeric", band_label(i)))
+                })?;
+            gains[i] = quantize_gain(raw.clamp(MIN_GAIN_DB, MAX_GAIN_DB));
+        }
+        let trim = if let Some(id) = nodes.trim_id {
+            self.transport.read_value(id)?.as_f64().unwrap_or(0.0)
+        } else {
+            0.0
+        };
+        let mut state = GeqState::from_gains(gains, kind);
+        state.trim_db = trim;
+        Ok(state)
+    }
+
+    pub fn verify_destination(
+        &mut self,
+        dest: Destination,
+        point: InsertPoint,
+        slot: u8,
+    ) -> Result<InsertInfo, WingError> {
+        let info = self.read_insert(&dest, point)?;
+        if info.fx != Some(slot) {
+            return Err(WingError::InsertNotAssigned {
+                destination: dest.to_string(),
+                point,
+                slot,
+            });
+        }
+        if !info.on {
+            return Err(WingError::InsertBypassed {
+                destination: dest.to_string(),
+                point,
+            });
+        }
+        Ok(info)
+    }
+
+    /// Apply a GEQ and verify every changed band.
+    ///
+    /// Apply a GEQ only if the console still matches the state the proposal
+    /// was generated from. The read and the check happen in the controller,
+    /// immediately before the first write; a separate caller-side read would
+    /// leave a race in which a console edit could be overwritten.
+    pub fn apply_geq_verified(
+        &mut self,
+        slot: u8,
+        expected: &GeqState,
+        proposed: &GeqState,
+        dest: Destination,
+        point: InsertPoint,
+    ) -> Result<GeqWriteReceipt, WingError> {
+        self.write_geq_if_current(slot, expected, proposed, dest, point)
+    }
+
+    /// Restore a snapshot only if the console still matches the pre-restore
+    /// state that the operator reviewed.
+    pub fn restore_geq_verified(
+        &mut self,
+        slot: u8,
+        expected: &GeqState,
+        snapshot: &GeqState,
+        dest: Destination,
+        point: InsertPoint,
+    ) -> Result<GeqWriteReceipt, WingError> {
+        self.write_geq_if_current(slot, expected, snapshot, dest, point)
+    }
+
+    /// Apply a GEQ against whatever is currently on the console. Used only by
+    /// explicit restore paths/tests that do not have a reviewed expected state;
+    /// normal AutoEQ apply goes through [`Self::apply_geq_verified`].
+    #[cfg(test)]
+    fn write_geq_verified(
+        &mut self,
+        slot: u8,
+        proposed: &GeqState,
+        dest: Destination,
+        point: InsertPoint,
+    ) -> Result<GeqWriteReceipt, WingError> {
+        if !self.writes_enabled {
+            return Err(WingError::WritesDisabled);
+        }
+        self.verify_destination(dest, point, slot)?;
+        let before = self.read_geq(slot)?;
+        self.write_geq_from(slot, before, proposed, dest, point)
+    }
+
+    /// Restore a saved snapshot through the same verified write path. Test-only:
+    /// production restore must supply the reviewed pre-restore state.
+    #[cfg(test)]
+    fn restore_geq(
+        &mut self,
+        slot: u8,
+        snapshot: &GeqState,
+        dest: Destination,
+        point: InsertPoint,
+    ) -> Result<GeqWriteReceipt, WingError> {
+        self.write_geq_verified(slot, snapshot, dest, point)
+    }
+
+    fn write_geq_if_current(
+        &mut self,
+        slot: u8,
+        expected: &GeqState,
+        proposed: &GeqState,
+        dest: Destination,
+        point: InsertPoint,
+    ) -> Result<GeqWriteReceipt, WingError> {
+        if !self.writes_enabled {
+            return Err(WingError::WritesDisabled);
+        }
+        self.verify_destination(dest, point, slot)?;
+        let before = self.read_geq(slot)?;
+        if !before.approx_eq(expected, READ_TOLERANCE_DB) {
+            return Err(WingError::StateChanged);
+        }
+        self.write_geq_from(slot, before, proposed, dest, point)
+    }
+
+    fn write_geq_from(
+        &mut self,
+        slot: u8,
+        before: GeqState,
+        proposed: &GeqState,
+        dest: Destination,
+        point: InsertPoint,
+    ) -> Result<GeqWriteReceipt, WingError> {
+        if before.kind != proposed.kind {
+            return Err(WingError::KindChangeUnsupported);
+        }
+        let nodes = self.geq_nodes(slot)?;
+        let mut written = Vec::new();
+        for i in 0..BAND_COUNT {
+            let target = quantize_gain(proposed.gains_db[i]);
+            if (target - before.gains_db[i]).abs() < GAIN_STEP_DB / 2.0 {
+                continue;
+            }
+            match self.write_float_verified(
+                nodes.band_ids[i],
+                target,
+                READ_TOLERANCE_DB,
+                &format!("GEQ {}", band_label(i)),
+            ) {
+                Ok(()) => written.push(i),
+                Err(e) => {
+                    // The failed band may have partially taken before its
+                    // read-back disagreed, so restore it as well.
+                    let mut restore = written.clone();
+                    restore.push(i);
+                    let rollback = self.rollback_summary(&nodes, &before, &restore);
+                    return Err(WingError::WriteFailed {
+                        parameter: format!("GEQ {} on FX{slot}", band_label(i)),
+                        message: e.to_string(),
+                        rollback,
+                    });
+                }
+            }
+        }
+
+        let after = match self.read_geq(slot) {
+            Ok(after) => after,
+            Err(e) => {
+                let rollback = self.rollback_summary(&nodes, &before, &written);
+                return Err(WingError::WriteFailed {
+                    parameter: format!("GEQ read-back on FX{slot}"),
+                    message: e.to_string(),
+                    rollback,
+                });
+            }
+        };
+
+        // Verify the whole effect, not only the bands we changed: a console
+        // glitch or an unexpected node alias must not leave a silent change.
+        let mut wanted = before.clone();
+        for &i in &written {
+            wanted.gains_db[i] = quantize_gain(proposed.gains_db[i]);
+        }
+        let mismatch = if after.kind != wanted.kind {
+            Some((
+                "GEQ type".to_string(),
+                "type changed during the write".to_string(),
+            ))
+        } else if !after.trim_db.is_finite()
+            || (after.trim_db - wanted.trim_db).abs() > READ_TOLERANCE_DB
+        {
+            Some((
+                "GEQ trim".to_string(),
+                format!(
+                    "trim changed from {:.2} to {:.2} dB",
+                    wanted.trim_db, after.trim_db
+                ),
+            ))
+        } else {
+            (0..BAND_COUNT)
+                .find(|&i| {
+                    !after.gains_db[i].is_finite()
+                        || (after.gains_db[i] - wanted.gains_db[i]).abs() > READ_TOLERANCE_DB
+                })
+                .map(|i| {
+                    (
+                        format!("GEQ {} on FX{slot}", band_label(i)),
+                        format!(
+                            "read-back is {:.2} dB, wanted {:.2} dB",
+                            after.gains_db[i], wanted.gains_db[i]
+                        ),
+                    )
+                })
+        };
+        if let Some((parameter, message)) = mismatch {
+            let rollback = self.rollback_summary(&nodes, &before, &written);
+            return Err(WingError::WriteFailed {
+                parameter,
+                message,
+                rollback,
+            });
+        }
+
+        Ok(GeqWriteReceipt {
+            slot,
+            before,
+            after,
+            bands_written: written,
+            destination: dest,
+            point,
+        })
+    }
+
+    fn rollback_summary(
+        &mut self,
+        nodes: &GeqNodes,
+        before: &GeqState,
+        written: &[usize],
+    ) -> String {
+        match self.rollback_bands(nodes, before, written) {
+            Ok(()) => {
+                "restored the bands written by this operation; verify the console".to_string()
+            }
+            Err(e) => format!("FAILED: {e}"),
+        }
+    }
+
+    fn write_float_verified(
+        &mut self,
+        id: i32,
+        value: f64,
+        tolerance: f64,
+        parameter: &str,
+    ) -> Result<(), WingError> {
+        self.transport.write_float(id, value)?;
+        let read = self.transport.read_value(id)?.as_f64().ok_or_else(|| {
+            WingError::InvalidValue(format!("{parameter} read-back is not numeric"))
+        })?;
+        if !read.is_finite() || (read - value).abs() > tolerance {
+            return Err(WingError::WriteVerification {
+                parameter: parameter.to_string(),
+                wrote: value,
+                read,
+            });
+        }
+        Ok(())
+    }
+
+    fn rollback_bands(
+        &mut self,
+        nodes: &GeqNodes,
+        before: &GeqState,
+        written: &[usize],
+    ) -> Result<(), WingError> {
+        let mut failures = Vec::new();
+        // Try every band even if one restore fails; partial recovery is better
+        // than stopping at the first error and leaving later bands changed.
+        for &i in written {
+            if let Err(e) = self.write_float_verified(
+                nodes.band_ids[i],
+                before.gains_db[i],
+                READ_TOLERANCE_DB,
+                &format!("rollback GEQ {}", band_label(i)),
+            ) {
+                failures.push(format!("{}: {e}", band_label(i)));
+            }
+        }
+        if failures.is_empty() {
+            Ok(())
+        } else {
+            Err(WingError::RollbackFailed(failures.join("; ")))
+        }
+    }
+
+    // ---------------------------------------------------------- oscillator
+
+    pub fn read_oscillator(&mut self, index: u8) -> Result<OscillatorState, WingError> {
+        if !(1..=2).contains(&index) {
+            return Err(WingError::InvalidValue(format!("oscillator {index}")));
+        }
+        let base = format!("/io/in/OSC/{index}");
+        let mode = self.read_string(&format!("{base}/osc/mode"))?;
+        let frequency_hz = self.read_float(&format!("{base}/osc/f"))?;
+        let level_db = self.read_float(&format!("{base}/osc/lvl"))?;
+        let muted = self.read_int(&format!("{base}/mute"))? != 0;
+        let channel_mode = self
+            .read_optional(&format!("{base}/mode"))?
+            .map(|v| v.display())
+            .unwrap_or_else(|| "M".into());
+        Ok(OscillatorState {
+            index,
+            mode,
+            frequency_hz,
+            level_db,
+            muted,
+            channel_mode,
+        })
+    }
+
+    pub fn configure_oscillator(
+        &mut self,
+        index: u8,
+        mode: &str,
+        frequency_hz: f64,
+        level_db: f64,
+    ) -> Result<OscillatorState, WingError> {
+        if !self.writes_enabled {
+            return Err(WingError::WritesDisabled);
+        }
+        let mode = mode.trim().to_ascii_uppercase();
+        if !matches!(mode.as_str(), "SINE" | "PINK" | "WHITE") {
+            return Err(WingError::InvalidValue(format!("oscillator mode {mode}")));
+        }
+        if !(20.0..=20_000.0).contains(&frequency_hz) {
+            return Err(WingError::InvalidValue(format!(
+                "frequency {frequency_hz} Hz"
+            )));
+        }
+        if !(-40.0..=-6.0).contains(&level_db) {
+            return Err(WingError::InvalidValue(format!("level {level_db} dB")));
+        }
+        let base = format!("/io/in/OSC/{index}");
+        let mode_id = self.id_of(&format!("{base}/osc/mode"))?;
+        let freq_id = self.id_of(&format!("{base}/osc/f"))?;
+        let level_id = self.id_of(&format!("{base}/osc/lvl"))?;
+        self.transport.write_string(mode_id, &mode)?;
+        self.transport.write_float(freq_id, frequency_hz)?;
+        self.transport.write_float(level_id, level_db)?;
+        let state = self.read_oscillator(index)?;
+        if !state.mode.eq_ignore_ascii_case(&mode) {
+            return Err(WingError::WriteVerificationText {
+                parameter: "oscillator mode".into(),
+                wrote: mode,
+                read: state.mode,
+            });
+        }
+        if (state.frequency_hz - frequency_hz).abs() > 0.5
+            || (state.level_db - level_db).abs() > 0.51
+        {
+            return Err(WingError::WriteVerification {
+                parameter: "oscillator frequency/level".into(),
+                wrote: frequency_hz,
+                read: state.frequency_hz,
+            });
+        }
+        Ok(state)
+    }
+
+    pub fn set_oscillator_muted(
+        &mut self,
+        index: u8,
+        muted: bool,
+    ) -> Result<OscillatorState, WingError> {
+        // Muting is always allowed, even after the write gate closes: it is
+        // the emergency stop path. Only unmuting needs a confirmed session.
+        if !muted && !self.writes_enabled {
+            return Err(WingError::WritesDisabled);
+        }
+        let path = format!("/io/in/OSC/{index}/mute");
+        let id = self.id_of(&path)?;
+        self.transport.write_int(id, i32::from(muted))?;
+        let read =
+            self.transport.read_value(id)?.as_i32().ok_or_else(|| {
+                WingError::InvalidValue("oscillator mute is not an integer".into())
+            })?;
+        if (read != 0) != muted {
+            return Err(WingError::WriteVerification {
+                parameter: "oscillator mute".into(),
+                wrote: i32::from(muted) as f64,
+                read: read as f64,
+            });
+        }
+        self.read_oscillator(index)
+    }
+
+    /// Unmute the oscillator. Only call after the measurement confirmation.
+    pub fn start_oscillator(&mut self, index: u8) -> Result<OscillatorState, WingError> {
+        self.set_oscillator_muted(index, false)
+    }
+
+    /// Mute the oscillator. This is the Stop Measurement emergency action.
+    pub fn stop_oscillator(&mut self, index: u8) -> Result<OscillatorState, WingError> {
+        self.set_oscillator_muted(index, true)
+    }
+
+    /// Read-only check of which input channels are currently fed by the
+    /// oscillator. Routing itself is never changed by this application.
+    pub fn oscillator_routed_channels(&mut self) -> Result<Vec<u8>, WingError> {
+        let mut out = Vec::new();
+        for n in 1..=CHANNEL_PROBE_MAX {
+            let path = format!("/ch/{n}/in/conn/grp");
+            if let Some(value) = self.read_optional(&path)? {
+                if value.display().to_ascii_uppercase().contains("OSC") {
+                    out.push(n);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    fn id_of(&self, path: &str) -> Result<i32, WingError> {
+        self.transport
+            .node_id(path)
+            .ok_or_else(|| WingError::UnknownPath(path.to_string()))
+    }
+}
+
+fn is_geq_model(model: &str) -> bool {
+    model.trim().eq_ignore_ascii_case("GEQ")
+}
+
+pub fn parse_fx_token(token: &str) -> Option<u8> {
+    let upper = token.trim().to_ascii_uppercase();
+    let number = upper.strip_prefix("FX")?;
+    number
+        .parse::<u8>()
+        .ok()
+        .filter(|n| (1..=FX_SLOT_COUNT).contains(n))
+}

@@ -1,0 +1,13 @@
+[package]
+name = "measurement"
+description = "Measurement sessions, calibration, and frequency-response validation"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+audio-engine.workspace = true
+thiserror.workspace = true
+serde.workspace = true
+tracing.workspace = true

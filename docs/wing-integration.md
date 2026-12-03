@@ -1,0 +1,142 @@
+# WING integration
+
+## Library
+
+The app uses **libwing 1.0.6** from crates.io as its only WING protocol
+implementation. It does not implement a second protocol.
+
+- Discovery: `WingConsole::scan(true)` probes active IPv4 interfaces and returns
+  after the first mixer replies (libwing 1.0.6 binds discovery sockets per
+  interface on Apple platforms).
+- Connection: `WingConsole::connect(Some(host))` for a manual IP, or libwing's
+  automatic discovery when no host is supplied.
+- Reads: `request_node_definition` / `request_node_data`; the reply stream is
+  consumed by a reader thread with bounded `recv_timeout`, because libwing's
+  `read()` blocks.
+- Writes: `set_float` / `set_int` / `set_string`, then a read-back through the
+  same transport.
+
+**Licensing:** libwing 1.0.6's Cargo metadata says `MIT`, while its bundled
+`LICENSE` file is Apache-2.0. Both are compatible with this workspace's
+`GPL-3.0-only` license, but the inconsistency should be resolved with the
+upstream project before distributing binaries.
+
+## Identity and inventory
+
+The console name, firmware and serial are read from:
+
+```text
+/$syscfg/consolename
+/$syscfg/$firmware
+/$syscfg/$serial
+```
+
+The protocol does not expose a reliable model node, so `ConsoleIdentity::model`
+is `None` rather than guessed.
+
+Strips are discovered for channels, auxes, buses, mains and matrices. Inserts are
+read at:
+
+```text
+/{ch|aux|bus|main|mtx}/{n}/{pre|post}ins/ins   -> NONE | FX1..FX16
+/{ch|aux|bus|main|mtx}/{n}/{pre|post}ins/on    -> insert active
+```
+
+Channel post-inserts additionally expose `mode` and `w`, which are read but never
+modified. The app never assigns or moves an insert.
+
+## GEQ discovery and access
+
+FX slots 1–16 are checked at `/fx/{slot}/mdl`. A slot is usable only when the model
+token is GEQ (`GEQ` or a documented variant). Because libwing's property map has
+no GEQ band ids, the app:
+
+1. reads the `/fx/{slot}/mdl` definition to obtain the slot node's parent id;
+2. requests that slot's child definitions (read-only);
+3. finds the GEQ child group, or uses the slot children directly;
+4. maps the 31 band parameter names, `type` and `trim` to ids;
+5. caches ids per slot and invalidates the cache if a later read reports an
+   unknown path or missing node.
+
+No schema generation, model switch or write is involved in discovery.
+
+## Oscillator
+
+The guided measurement uses the WING oscillator:
+
+```text
+/io/in/OSC/{1|2}/osc/mode   PINK | WHITE | SINE
+/io/in/OSC/{1|2}/osc/f      frequency (used for SINE)
+/io/in/OSC/{1|2}/osc/lvl    level, −40 … −6 dB
+/io/in/OSC/{1|2}/mute       mute flag
+```
+
+Routing is verified read-only by scanning channel input connections for `OSC`.
+The app refuses to start a measurement when no channel is fed by the oscillator.
+Mute polarity is assumed to be `1 = muted`, consistent with the protocol/library;
+this is one of the items that must be confirmed on hardware.
+
+## Measurement preparation
+
+Before unmuting the oscillator the worker:
+
+1. requires that writes were enabled for this confirmed action;
+2. verifies the selected destination insert points at the chosen FX slot and is
+   active;
+3. reads the GEQ and refuses if it no longer matches what the UI showed;
+4. verifies oscillator routing;
+5. configures and starts the oscillator;
+6. aborts and mutes the oscillator on any failure.
+
+The app then waits for a non-clipped signal above −50 dBFS before starting the
+measurement session. A timeout or clipped input aborts and mutes the oscillator.
+Emergency mute is allowed even when the write gate is closed, so Stop works after
+a gate failure or disconnect path. The UI also aborts a stalled capture if no
+audio frames arrive (12 s awaiting signal, averaging time + 15 s while capturing).
+
+The measurement records its FX slot, destination, insert point and starting GEQ.
+Generation and apply refuse if the current selections differ, so a correction
+measured through one insert cannot be written through another.
+
+## Apply transaction
+
+`ApplyGeq` is not a blind write:
+
+1. require the write gate;
+2. verify destination insert assignment and active state;
+3. read the GEQ and compare it with the state the proposal was generated from
+   atomically, immediately before the first write (0.13 dB tolerance, including
+   trim); refuse if the console changed;
+4. refuse a type change;
+5. quantise each target band to 0.25 dB and skip unchanged bands;
+6. write each band and read it back within tolerance;
+7. on any failure, attempt to restore every band already written, including the
+   failing band, and report aggregate rollback failures;
+8. re-read the whole GEQ and verify all 31 bands and trim;
+9. return a receipt containing before/after state and the changed band list.
+
+The UI saves a full snapshot **before** enabling writes, and offers undo of the
+last write plus restore from any snapshot. Restore requires a fresh read of the
+current slot, snapshots that pre-restore state, sends it as the expected state,
+and uses the same verified write path. Trim and insert assignments are never
+touched by AutoEQ.
+
+## Connection monitoring
+
+While connected, the UI sends a lightweight liveness read every five seconds.
+If it fails, the worker attempts to mute both oscillators, disables writes,
+disconnects, and reports the loss. The UI clears console state and discards any
+active measurement. There is no automatic reconnect yet; the user reconnects from
+the Connection page.
+
+## Hardware-unverified behavior
+
+No physical WING was available. The following require real-console confirmation:
+
+- discovery on the target network/firmware;
+- GEQ model names and band node names;
+- oscillator mute polarity, level units and routing property;
+- exact GEQ filter behavior;
+- insert path behavior on every strip type;
+- read-back timing and tolerance;
+- behavior during console reboot/network loss.

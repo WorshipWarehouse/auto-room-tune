@@ -1,0 +1,6 @@
+/target
+/libwing-*/
+*.tgz
+/propmap.jsonl
+.DS_Store
+/tmp
