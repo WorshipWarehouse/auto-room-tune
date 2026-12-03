@@ -7,7 +7,9 @@
 //! All console writes are reached through explicit confirmation dialogs.
 
 mod audio_service;
+mod auto_tune;
 mod measurement_binding;
+mod mic_permission;
 mod plot;
 mod ui;
 mod wing_service;
@@ -24,20 +26,23 @@ use eframe::egui;
 use egui::Color32;
 use geq::{band_label, GeqModel, GeqState, BAND_COUNT};
 use measurement::{
-    MeasurementConfig, MeasurementResult, MeasurementSession, MicCalibration, QualityIssue,
-    QualityReport,
+    FrequencyResponse, MeasurementConfig, MeasurementResult, MeasurementSession, MicCalibration,
+    QualityIssue, QualityReport, ResponsePoint,
 };
 use optimizer::{optimize, EqProposal, OptimizerConfig};
-use storage::{AppSettings, GeqSnapshot, SavedCurve, SavedMeasurement, SavedResult, Storage};
+use storage::{
+    AppSettings, GeqSnapshot, MeasurementSource, SavedCurve, SavedMeasurement, SavedResult, Storage,
+};
 use target_curves::{TargetCurve, TargetPoint};
 use wing_controller::{
     ConsoleIdentity, Destination, DiscoveredConsole, GeqSlot, GeqWriteReceipt, InsertInfo,
-    InsertPoint, OscillatorState, StripInfo,
+    InsertPoint, OscillatorState, RtaConfig, RtaFrame, StripInfo,
 };
 
-use audio_service::{AudioCommand, AudioEvent, AudioService};
+use audio_service::{AudioCommand, AudioDiagnostic, AudioEvent, AudioService, CapturePermission};
 use measurement_binding::MeasurementBinding;
-use wing_service::{OscillatorConfig, WingCommand, WingEvent, WingService};
+use mic_permission::MicPermission;
+use wing_service::{BalanceResult, OscillatorConfig, WingCommand, WingEvent, WingService};
 
 const BG: Color32 = Color32::from_rgb(10, 12, 16);
 const PANEL: Color32 = Color32::from_rgb(20, 24, 30);
@@ -56,23 +61,21 @@ const OK: Color32 = Color32::from_rgb(74, 222, 128);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Tab {
-    Connection,
+    Start,
     Setup,
-    Rta,
-    Target,
-    AutoEq,
-    Results,
+    Measure,
+    Tune,
+    History,
 }
 
 impl Tab {
-    fn all() -> [(Tab, &'static str); 6] {
+    fn all() -> [(Tab, &'static str); 5] {
         [
-            (Tab::Connection, "Connection"),
+            (Tab::Start, "Start"),
             (Tab::Setup, "Setup"),
-            (Tab::Rta, "RTA"),
-            (Tab::Target, "Target Curve"),
-            (Tab::AutoEq, "AutoEQ"),
-            (Tab::Results, "Results"),
+            (Tab::Measure, "Measure"),
+            (Tab::Tune, "Tune"),
+            (Tab::History, "History"),
         ]
     }
 }
@@ -105,6 +108,9 @@ impl MeasureState {
 #[derive(Clone)]
 enum Confirm {
     StartMeasurement,
+    AutoTune,
+    Balance,
+    MainBalance(f64),
     StartOscillator,
     ApplyEq,
     Restore {
@@ -119,6 +125,7 @@ enum Confirm {
 
 struct AutoEqApp {
     tab: Tab,
+    target_editor_open: bool,
     storage: Option<Storage>,
     settings: AppSettings,
     toast: Option<(String, bool)>,
@@ -127,6 +134,10 @@ struct AutoEqApp {
     wing: WingService,
     devices: Vec<InputDeviceInfo>,
     audio_status: EngineStatus,
+    audio_diagnostic: Option<AudioDiagnostic>,
+    audio_diagnostic_running: bool,
+    mic_permission: MicPermission,
+    last_audio_error: Option<String>,
     frame: Option<SpectrumFrame>,
     last_level_db: f64,
     last_peak: f64,
@@ -150,6 +161,11 @@ struct AutoEqApp {
     oscillator: Option<OscillatorState>,
     routed_channels: Vec<u8>,
     osc_started: bool,
+    rta_frame: Option<RtaFrame>,
+    rta_last_seen: Option<Instant>,
+    last_rta_poll: Instant,
+    rta_config_before: Option<RtaConfig>,
+    input_gain: Option<f64>,
 
     measure_state: MeasureState,
     measurement: Option<MeasurementResult>,
@@ -179,6 +195,9 @@ struct AutoEqApp {
     results: Vec<SavedResult>,
 
     confirm: Option<Confirm>,
+    auto_run: Option<auto_tune::AutoRun>,
+    balance_result: Option<BalanceResult>,
+    balance_running: bool,
 }
 
 fn main() -> eframe::Result<()> {
@@ -199,6 +218,39 @@ fn main() -> eframe::Result<()> {
                 eprintln!("FAIL: {e}");
                 std::process::exit(1);
             }
+        };
+    }
+
+    if std::env::args().any(|a| a == "--audio-diagnostic") {
+        let authorization = mic_permission::current();
+        println!("microphone permission: {}", authorization.label());
+        println!("{}", authorization.detail());
+
+        let diagnostic = audio_service::probe_capture(EngineConfig::default());
+        println!("capture test: {}", diagnostic.permission.label());
+        println!("device: {}", diagnostic.device_name);
+        println!(
+            "frames: {}; inputs discovered: {}",
+            diagnostic.frames,
+            diagnostic.devices.len()
+        );
+        for device in &diagnostic.devices {
+            println!(
+                "  - {} ({}{})",
+                device.name,
+                device.id,
+                if device.is_default { ", default" } else { "" }
+            );
+        }
+        for error in &diagnostic.errors {
+            println!("error: {error}");
+        }
+        return if diagnostic.permission == CapturePermission::Granted {
+            println!("PASS");
+            Ok(())
+        } else {
+            eprintln!("FAIL: audio capture did not produce samples");
+            std::process::exit(1);
         };
     }
 
@@ -282,7 +334,8 @@ impl AutoEqApp {
             None => AppSettings::default(),
         };
         let mut app = Self {
-            tab: Tab::Connection,
+            tab: Tab::Start,
+            target_editor_open: false,
             storage,
             settings,
             toast,
@@ -290,6 +343,10 @@ impl AutoEqApp {
             wing: WingService::spawn(),
             devices: Vec::new(),
             audio_status: EngineStatus::default(),
+            audio_diagnostic: None,
+            audio_diagnostic_running: false,
+            mic_permission: mic_permission::current(),
+            last_audio_error: None,
             frame: None,
             last_level_db: -200.0,
             last_peak: 0.0,
@@ -312,6 +369,11 @@ impl AutoEqApp {
             oscillator: None,
             routed_channels: Vec::new(),
             osc_started: false,
+            rta_frame: None,
+            rta_last_seen: None,
+            last_rta_poll: Instant::now(),
+            rta_config_before: None,
+            input_gain: None,
             measure_state: MeasureState::Idle,
             measurement: None,
             measurement_usable: false,
@@ -337,6 +399,9 @@ impl AutoEqApp {
             measurements: Vec::new(),
             results: Vec::new(),
             confirm: None,
+            auto_run: None,
+            balance_result: None,
+            balance_running: false,
         };
         app.insert_point = app.settings.insert_point;
         app.destination = app.settings.destination;
@@ -353,12 +418,24 @@ impl AutoEqApp {
     }
 
     fn reload_devices(&mut self) {
+        self.mic_permission = mic_permission::current();
         match audio_engine::input_devices() {
-            Ok(devices) => {
-                if self.settings.audio_device.is_none() {
+            Ok(mut devices) => {
+                // The intended rig feeds the measurement mic through the WING's
+                // USB audio interface, so surface that endpoint first and pick
+                // it by default when the saved device is unavailable.
+                devices.sort_by_key(|d| !is_wing_audio_device(d));
+                let missing = self
+                    .settings
+                    .audio_device
+                    .as_ref()
+                    .map(|id| !devices.iter().any(|d| &d.id == id))
+                    .unwrap_or(true);
+                if missing {
                     self.settings.audio_device = devices
                         .iter()
-                        .find(|d| d.is_default)
+                        .find(|d| is_wing_audio_device(d))
+                        .or_else(|| devices.iter().find(|d| d.is_default))
                         .or_else(|| devices.first())
                         .map(|d| d.id.clone());
                 }
@@ -463,12 +540,127 @@ impl AutoEqApp {
         }
     }
 
+    /// The correction goal shown in the UI: the built-in flat response or a
+    /// saved target curve. Calculations still use `TargetCurve` directly.
+    pub(crate) fn goal_label(&self) -> String {
+        if self.selected_curve_id.is_none() && self.target.name.eq_ignore_ascii_case("flat") {
+            "Flat response".into()
+        } else {
+            self.target.name.clone()
+        }
+    }
+
     fn oscillator_config(&self) -> OscillatorConfig {
         OscillatorConfig {
             index: self.settings.oscillator_index,
             mode: self.settings.oscillator_mode.clone(),
             frequency_hz: 1000.0,
             level_db: self.settings.oscillator_level_db,
+        }
+    }
+
+    fn wants_rta(&self) -> bool {
+        self.settings.measurement_source == MeasurementSource::WingNetwork
+    }
+
+    fn input_ready(&self) -> bool {
+        if self.wants_rta() {
+            self.identity.is_some() && self.rta_last_seen.is_some()
+        } else {
+            self.audio_status.running
+        }
+    }
+
+    fn restore_rta_after_measurement(&mut self) {
+        let Some(config) = self.rta_config_before.take() else {
+            return;
+        };
+        // The RTA configuration is a console write, so briefly reopen the
+        // gate that the measurement path closes after unmuting the oscillator.
+        self.ensure_writes();
+        self.wing.send(WingCommand::RestoreRta(config));
+        self.wing.send(WingCommand::EnableWrites(false));
+    }
+
+    fn on_rta_frame(&mut self, frame: RtaFrame) {
+        if !self.wants_rta() || !self.measure_state.active() {
+            return;
+        }
+        let state = std::mem::replace(&mut self.measure_state, MeasureState::Idle);
+        let mut finished: Option<MeasurementSession> = None;
+        let mut stop_noise = false;
+        let mut message: Option<(String, bool)> = None;
+
+        let next = match state {
+            MeasureState::AwaitingSignal { started, routed } => {
+                // The RTA source change and the console's slow detector need a
+                // moment to settle before the first frame is representative.
+                if started.elapsed() < Duration::from_millis(900) {
+                    MeasureState::AwaitingSignal { started, routed }
+                } else if frame.input_db > -60.0 {
+                    match MeasurementSession::new(self.measurement_config(), None, now_epoch()) {
+                        Ok(session) => {
+                            self.ok("WING RTA signal acquired; measurement started.");
+                            MeasureState::Capturing {
+                                session: Box::new(session),
+                                started: Instant::now(),
+                            }
+                        }
+                        Err(e) => {
+                            stop_noise = true;
+                            message = Some((format!("Could not start measurement: {e}"), true));
+                            MeasureState::Idle
+                        }
+                    }
+                } else if started.elapsed() > Duration::from_secs(8) {
+                    stop_noise = true;
+                    message = Some((
+                        "No signal appeared in the WING RTA. Check the mic input channel, \
+                         preamp gain, RTA source lock and oscillator routing."
+                            .into(),
+                        true,
+                    ));
+                    MeasureState::Idle
+                } else {
+                    MeasureState::AwaitingSignal { started, routed }
+                }
+            }
+            MeasureState::Capturing {
+                mut session,
+                started,
+            } => match rta_spectrum_frame(&frame, frame.seq) {
+                Some(spectrum) => match session.push(&spectrum, 0.05) {
+                    Ok(()) => {
+                        if session.progress().ready {
+                            finished = Some(*session);
+                            stop_noise = true;
+                            MeasureState::Idle
+                        } else {
+                            MeasureState::Capturing { session, started }
+                        }
+                    }
+                    Err(e) => {
+                        stop_noise = true;
+                        message = Some((format!("Measurement failed: {e}"), true));
+                        MeasureState::Idle
+                    }
+                },
+                None => MeasureState::Capturing { session, started },
+            },
+            other => other,
+        };
+        self.measure_state = next;
+        if stop_noise {
+            let index = self.settings.oscillator_index;
+            self.wing.send(WingCommand::StopOscillator(index));
+            self.wing.send(WingCommand::EnableWrites(false));
+            self.restore_rta_after_measurement();
+        }
+        if let Some((msg, err)) = message {
+            self.set_toast(msg, err);
+        }
+        if let Some(session) = finished {
+            self.finish_session(session);
         }
     }
 
@@ -483,6 +675,27 @@ impl AutoEqApp {
                     }
                     self.audio_status = status;
                 }
+                Ok(AudioEvent::Diagnostic(diagnostic)) => {
+                    self.audio_diagnostic_running = false;
+                    self.mic_permission = mic_permission::current();
+                    let diagnostic = *diagnostic;
+                    if diagnostic.permission == CapturePermission::Granted {
+                        self.ok(format!(
+                            "Capture test passed: {} frame(s) from {}.",
+                            diagnostic.frames, diagnostic.device_name
+                        ));
+                    } else {
+                        self.error(format!(
+                            "Capture test failed: {}",
+                            diagnostic
+                                .errors
+                                .first()
+                                .cloned()
+                                .unwrap_or_else(|| diagnostic.permission.label().into())
+                        ));
+                    }
+                    self.audio_diagnostic = Some(diagnostic);
+                }
                 Ok(AudioEvent::Frame(event)) => {
                     self.last_level_db = event.frame.broadband[3];
                     self.last_peak = event.frame.peak;
@@ -491,6 +704,8 @@ impl AutoEqApp {
                     self.on_audio_frame(frame, event.dt_s);
                 }
                 Ok(AudioEvent::Error(message)) => {
+                    self.audio_status.error = Some(message.clone());
+                    self.last_audio_error = Some(message.clone());
                     if self.measure_state.active() {
                         self.abort_measurement(format!(
                             "Audio device error: {message}. The measurement was discarded."
@@ -506,6 +721,9 @@ impl AutoEqApp {
     }
 
     fn on_audio_frame(&mut self, frame: SpectrumFrame, dt_s: f64) {
+        if self.wants_rta() {
+            return;
+        }
         let state = std::mem::replace(&mut self.measure_state, MeasureState::Idle);
         let mut finished: Option<MeasurementSession> = None;
         let mut stop_oscillator = false;
@@ -548,8 +766,8 @@ impl AutoEqApp {
                 } else if started.elapsed() > Duration::from_secs(8) {
                     stop_oscillator = true;
                     message = Some((
-                        "No signal reached the microphone. Check the input device, channel and \
-                         console routing."
+                        "No signal reached the microphone. Check the WING USB input, the selected \
+                         USB channel, the WING input routing and the preamp gain."
                             .into(),
                         true,
                     ));
@@ -613,6 +831,7 @@ impl AutoEqApp {
             Err(e) => self.error(format!("Measurement could not be finalised: {e}")),
         }
         self.measure_state = MeasureState::Idle;
+        self.auto_measurement_finished();
     }
 
     fn save_measurement_record(&mut self, result: &MeasurementResult) {
@@ -644,7 +863,17 @@ impl AutoEqApp {
         let index = self.settings.oscillator_index;
         self.wing.send(WingCommand::StopOscillator(index));
         self.wing.send(WingCommand::EnableWrites(false));
-        self.error(reason);
+        self.restore_rta_after_measurement();
+        if self
+            .auto_run
+            .as_ref()
+            .map(|r| r.phase.running())
+            .unwrap_or(false)
+        {
+            self.auto_fail(reason);
+        } else {
+            self.error(reason);
+        }
     }
 
     fn drain_wing(&mut self) {
@@ -681,6 +910,9 @@ impl AutoEqApp {
                 self.geq_current = None;
                 self.wing.send(WingCommand::RefreshInventory);
                 self.wing.send(WingCommand::ListGeqSlots);
+                self.wing
+                    .send(WingCommand::SetRtaChannel(self.settings.mic_channel));
+                self.wing.send(WingCommand::ReadOscillatorRouting);
             }
             WingEvent::Disconnected => {
                 let measuring = self.measure_state.active();
@@ -691,6 +923,9 @@ impl AutoEqApp {
                 self.destination_verified = None;
                 self.measure_state = MeasureState::Idle;
                 self.osc_started = false;
+                self.rta_frame = None;
+                self.rta_last_seen = None;
+                self.rta_config_before = None;
                 self.awaiting_apply = false;
                 if measuring {
                     self.error(
@@ -777,8 +1012,8 @@ impl AutoEqApp {
                     self.routed_channels = channels;
                     if empty {
                         self.error(
-                            "No channel is currently fed by the oscillator. Route OSC to the \
-                             system input on the console.",
+                            "No console channel is currently fed by the oscillator. Route OSC to \
+                             a channel feeding the PA on the WING.",
                         );
                     } else {
                         self.ok(format!(
@@ -793,15 +1028,76 @@ impl AutoEqApp {
                 }
                 Err(e) => self.error(format!("Could not read oscillator routing: {e}")),
             },
+            WingEvent::RtaFrame(frame) => {
+                self.rta_last_seen = Some(Instant::now());
+                self.rta_frame = Some(frame.clone());
+                self.on_rta_frame(frame);
+            }
+            WingEvent::RtaRestored(result) => match result {
+                Ok(()) => {}
+                Err(e) => self.error(format!(
+                    "The WING RTA settings could not be restored: {e}. Check the RTA source \
+                     in the console before the next measurement."
+                )),
+            },
+            WingEvent::InputGain(result) => match result {
+                Ok(gain) => self.input_gain = Some(gain),
+                Err(e) => self.error(format!("Could not read the WING input gain: {e}")),
+            },
+            WingEvent::AutoPrepared(result) => self.auto_prepared(result),
+            WingEvent::BalanceMeasured(result) => {
+                self.balance_running = false;
+                self.wing.send(WingCommand::EnableWrites(false));
+                match result {
+                    Ok(balance) => {
+                        let difference = balance.difference_db();
+                        self.ok(if difference.abs() < 1.0 {
+                            format!(
+                                "Left/right balance is within {:.1} dB (left {:.1}, right {:.1}).",
+                                difference.abs(),
+                                balance.left_db,
+                                balance.right_db
+                            )
+                        } else {
+                            format!(
+                                "{} is {:.1} dB louder. Review the balance result below.",
+                                if difference > 0.0 { "Right" } else { "Left" },
+                                difference.abs()
+                            )
+                        });
+                        self.balance_result = Some(balance);
+                    }
+                    Err(e) => {
+                        self.error(format!("Balance check failed: {e}"));
+                        self.balance_result = None;
+                    }
+                }
+            }
+            WingEvent::MainBalance(result) => match result {
+                Ok(balance) => {
+                    self.wing.send(WingCommand::EnableWrites(false));
+                    self.ok(format!("WING Main 1 balance set to {balance:+.1} dB."));
+                }
+                Err(e) => {
+                    self.wing.send(WingCommand::EnableWrites(false));
+                    self.error(format!("Could not set the main balance: {e}"));
+                }
+            },
             WingEvent::MeasurementPrepared {
                 slot,
                 geq,
                 oscillator,
                 routed_channels,
+                rta_previous,
             } => {
                 if !matches!(self.measure_state, MeasureState::Starting) {
                     self.wing
                         .send(WingCommand::StopOscillator(oscillator.index));
+                    if let Some(config) = rta_previous {
+                        self.ensure_writes();
+                        self.wing.send(WingCommand::RestoreRta(config));
+                    }
+                    self.wing.send(WingCommand::EnableWrites(false));
                     return;
                 }
                 self.geq_current = Some(geq.clone());
@@ -810,6 +1106,7 @@ impl AutoEqApp {
                 self.routed_channels = routed_channels;
                 self.osc_started = true;
                 self.oscillator = Some(oscillator);
+                self.rta_config_before = rta_previous;
                 self.measure_state = MeasureState::AwaitingSignal {
                     started: Instant::now(),
                     routed: self.routed_channels.clone(),
@@ -822,6 +1119,7 @@ impl AutoEqApp {
             WingEvent::GeqApplied { kind, receipt } => {
                 self.awaiting_apply = false;
                 self.wing.send(WingCommand::EnableWrites(false));
+                let success = receipt.is_ok();
                 match *receipt {
                     Ok(receipt) => {
                         self.geq_current = Some(receipt.after.clone());
@@ -845,6 +1143,15 @@ impl AutoEqApp {
                             self.wing.send(WingCommand::ReadGeq(slot));
                         }
                     }
+                }
+                if kind == wing_service::GeqWriteKind::Apply
+                    && self
+                        .auto_run
+                        .as_ref()
+                        .map(|r| r.phase.running())
+                        .unwrap_or(false)
+                {
+                    self.auto_apply_finished(success);
                 }
             }
             WingEvent::ShutdownComplete => {}
@@ -947,6 +1254,7 @@ impl AutoEqApp {
             destination: dest,
             point: self.insert_point,
             oscillator: self.oscillator_config(),
+            rta_channel: self.wants_rta().then_some(self.settings.mic_channel),
         });
         self.measure_state = MeasureState::Starting;
         self.proposal = None;
@@ -986,9 +1294,18 @@ impl AutoEqApp {
     }
 
     fn stop_measurement(&mut self) {
+        if self
+            .auto_run
+            .as_ref()
+            .map(|r| r.phase.running())
+            .unwrap_or(false)
+        {
+            self.stop_auto_tune();
+        }
         let index = self.settings.oscillator_index;
         self.wing.send(WingCommand::StopOscillator(index));
         self.wing.send(WingCommand::EnableWrites(false));
+        self.restore_rta_after_measurement();
         let state = std::mem::replace(&mut self.measure_state, MeasureState::Idle);
         if let MeasureState::Capturing { session, .. } = state {
             if session.progress().elapsed_s >= 1.0 {
@@ -1008,6 +1325,33 @@ impl AutoEqApp {
             .send(WingCommand::ConfigureOscillator(config.clone()));
         self.wing.send(WingCommand::StartOscillator(config.index));
         self.ok("Starting the oscillator…");
+    }
+
+    fn begin_balance_check(&mut self) {
+        if self.identity.is_none() {
+            self.error("Connect the WING before checking speaker balance.");
+            return;
+        }
+        if self.routed_channels.is_empty() {
+            self.error(
+                "Check the oscillator routing in Setup first; the balance check needs to know \
+                 which channels feed the PA.",
+            );
+            return;
+        }
+        if self.rta_frame.is_none() {
+            self.error("The WING RTA is not streaming; wait for it and try again.");
+            return;
+        }
+        self.balance_result = None;
+        self.balance_running = true;
+        self.ensure_writes();
+        self.wing.send(WingCommand::RunBalance {
+            channels: self.routed_channels.clone(),
+            oscillator: self.oscillator_config(),
+            seconds: 2.0,
+        });
+        self.ok("Checking left and right speaker levels; the test noise is steered side to side…");
     }
 
     fn stop_test_oscillator(&mut self) {
@@ -1216,7 +1560,7 @@ impl AutoEqApp {
 
     fn can_measure(&self) -> bool {
         self.identity.is_some()
-            && self.audio_status.running
+            && self.input_ready()
             && self.geq_current.is_some()
             && self.geq_slot.is_some()
             && self.destination.is_some()
@@ -1224,17 +1568,9 @@ impl AutoEqApp {
     }
 
     fn start_audio(&mut self) {
-        let Some(device_id) = self.settings.audio_device.clone() else {
+        let Some(config) = self.engine_config() else {
             self.error("Select an audio input device first.");
             return;
-        };
-        let config = EngineConfig {
-            device_id: Some(device_id),
-            channel: self.settings.input_channel,
-            fft_size: DEFAULT_FFT_SIZE,
-            weighting: Weighting::Z,
-            averaging_tau_s: self.averaging_tau_s,
-            peak_hold: self.peak_hold,
         };
         if self.audio.tx.send(AudioCommand::Start(config)).is_err() {
             self.error("The audio worker is not running. Restart the application.");
@@ -1242,6 +1578,43 @@ impl AutoEqApp {
         }
         self.apply_calibration_to_audio();
         self.ok("Opening the audio input…");
+    }
+
+    fn engine_config(&self) -> Option<EngineConfig> {
+        let device_id = self.settings.audio_device.clone()?;
+        Some(EngineConfig {
+            device_id: Some(device_id),
+            channel: self.settings.input_channel,
+            fft_size: DEFAULT_FFT_SIZE,
+            weighting: Weighting::Z,
+            averaging_tau_s: self.averaging_tau_s,
+            peak_hold: self.peak_hold,
+        })
+    }
+
+    fn start_audio_diagnostic(&mut self) {
+        let Some(config) = self.engine_config() else {
+            self.error("Select an audio input device before testing the microphone.");
+            return;
+        };
+        if self.audio_diagnostic_running {
+            return;
+        }
+        if self.audio.tx.send(AudioCommand::Diagnose(config)).is_err() {
+            self.error("The audio worker is not running. Restart the application.");
+            return;
+        }
+        self.audio_diagnostic = None;
+        self.audio_diagnostic_running = true;
+        self.ok("Testing microphone permission and device capture…");
+    }
+
+    fn open_microphone_settings(&mut self) {
+        let url = "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone";
+        match std::process::Command::new("open").arg(url).spawn() {
+            Ok(_) => self.ok("Opened macOS microphone privacy settings."),
+            Err(e) => self.error(format!("Could not open System Settings: {e}")),
+        }
     }
 
     fn apply_calibration_to_audio(&self) {
@@ -1414,36 +1787,79 @@ impl eframe::App for AutoEqApp {
         self.drain_audio();
         self.drain_wing();
         self.enforce_measurement_timeouts();
+        self.tick_auto_tune();
         if self.identity.is_some() && self.last_connection_check.elapsed() >= Duration::from_secs(5)
         {
             self.last_connection_check = Instant::now();
             self.wing.send(WingCommand::CheckConnection);
         }
+        if self.identity.is_some() && self.last_rta_poll.elapsed() >= Duration::from_millis(100) {
+            self.last_rta_poll = Instant::now();
+            self.wing.send(WingCommand::ReadRta);
+        }
 
         let ctx = ui.ctx().clone();
+        if ctx.input(|i| i.modifiers.command && !i.modifiers.shift) {
+            for (tab, key) in [
+                (Tab::Start, egui::Key::Num1),
+                (Tab::Setup, egui::Key::Num2),
+                (Tab::Measure, egui::Key::Num3),
+                (Tab::Tune, egui::Key::Num4),
+                (Tab::History, egui::Key::Num5),
+            ] {
+                if ctx.input(|i| i.key_pressed(key)) {
+                    self.tab = tab;
+                }
+            }
+        }
         egui::Frame::central_panel(ui.style())
             .fill(BG)
             .inner_margin(egui::Margin::same(0))
             .show(ui, |ui| {
-                self.top_bar(ui);
-                self.nav_bar(ui);
-                self.status_bar(ui);
-                egui::ScrollArea::vertical()
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
+                egui::Panel::top("app_top")
+                    .frame(
                         egui::Frame::new()
-                            .inner_margin(egui::Margin::symmetric(16, 12))
+                            .fill(PANEL)
+                            .inner_margin(egui::Margin::symmetric(16, 8))
+                            .stroke(egui::Stroke::new(1.0, BORDER)),
+                    )
+                    .show(ui, |ui| self.top_bar(ui));
+                egui::Panel::bottom("app_status")
+                    .frame(
+                        egui::Frame::new()
+                            .fill(PANEL)
+                            .inner_margin(egui::Margin::symmetric(16, 5)),
+                    )
+                    .show(ui, |ui| self.status_bar(ui));
+                egui::Panel::left("app_nav")
+                    .resizable(false)
+                    .exact_size(184.0)
+                    .frame(
+                        egui::Frame::new()
+                            .fill(PANEL)
+                            .inner_margin(egui::Margin::symmetric(10, 0)),
+                    )
+                    .show(ui, |ui| self.sidebar(ui));
+                egui::CentralPanel::default()
+                    .frame(
+                        egui::Frame::new()
+                            .fill(BG)
+                            .inner_margin(egui::Margin::symmetric(20, 14)),
+                    )
+                    .show(ui, |ui| {
+                        egui::ScrollArea::vertical()
+                            .auto_shrink([false, false])
                             .show(ui, |ui| match self.tab {
-                                Tab::Connection => self.ui_connection(ui),
+                                Tab::Start => self.ui_start(ui),
                                 Tab::Setup => self.ui_setup(ui),
-                                Tab::Rta => self.ui_rta(ui),
-                                Tab::Target => self.ui_target(ui),
-                                Tab::AutoEq => self.ui_autoeq(ui),
-                                Tab::Results => self.ui_results(ui),
+                                Tab::Measure => self.ui_measure(ui),
+                                Tab::Tune => self.ui_tune(ui),
+                                Tab::History => self.ui_history(ui),
                             });
                     });
             });
 
+        self.target_editor_window(&ctx);
         if self.confirm.is_some() {
             self.confirm_modal(&ctx);
         }
@@ -1457,7 +1873,21 @@ impl Drop for AutoEqApp {
             let _ = storage.save_settings(&self.settings);
         }
         let index = self.settings.oscillator_index;
+        let rta = self
+            .auto_run
+            .as_ref()
+            .and_then(|run| run.rta_original.clone())
+            .or_else(|| self.rta_config_before.clone());
+        if let Some(config) = rta {
+            // Closing during a measurement or automatic tune must not leave the
+            // console RTA repointed at the mic input. Queue the restore before
+            // the shutdown command and keep the write gate open just long
+            // enough for the worker to process it.
+            let _ = self.wing.tx.send(WingCommand::EnableWrites(true));
+            let _ = self.wing.tx.send(WingCommand::RestoreRta(config));
+        }
         let _ = self.wing.tx.send(WingCommand::StopOscillator(index));
+        let _ = self.wing.tx.send(WingCommand::EnableWrites(false));
         let _ = self.wing.tx.send(WingCommand::Shutdown);
         // Give the worker a moment to mute a running oscillator before the
         // process exits. The worker bounds its own console reads.
@@ -1481,4 +1911,115 @@ fn now_epoch() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
+}
+
+/// Turn a WING RTA snapshot (120 one-twelfth-octave bands) into the frame the
+/// existing measurement session already knows how to average and quality-check.
+fn rta_spectrum_frame(frame: &RtaFrame, seq: u64) -> Option<SpectrumFrame> {
+    if frame.bands_db.len() != 120 {
+        return None;
+    }
+    let points = frame
+        .bands_db
+        .iter()
+        .enumerate()
+        .map(|(i, db)| ResponsePoint {
+            frequency_hz: 20.0 * 2f64.powf(i as f64 / 12.0),
+            gain_db: *db,
+        })
+        .collect::<Vec<_>>();
+    let response = FrequencyResponse::new(points).ok()?;
+    let hires = hires_frequencies()
+        .into_iter()
+        .map(|f| response.gain_at(f))
+        .collect::<Vec<_>>();
+    let bands = std::array::from_fn(|i| response.gain_at(THIRD_OCTAVE_CENTERS[i]));
+    Some(SpectrumFrame {
+        sample_rate: 48_000,
+        fft_size: 16_384,
+        weighting: Weighting::Z,
+        bands_db: bands,
+        bands_instant_db: bands,
+        peaks_db: None,
+        hires_db: hires.clone(),
+        hires_instant_db: hires,
+        broadband: [frame.input_db; 4],
+        peak: 10f64.powf(frame.input_db / 20.0),
+        rms: 10f64.powf(frame.input_db / 20.0),
+        clipped: false,
+        bin_hz: Vec::new(),
+        bin_power_db: Vec::new(),
+        seq,
+        stalled: false,
+    })
+}
+
+/// The WING exposes its input channels as a USB audio capture device.
+/// Detect by name or manufacturer; the user can always pick another endpoint.
+pub(crate) fn is_wing_audio_device(device: &InputDeviceInfo) -> bool {
+    let name = device.name.to_lowercase();
+    let manufacturer = device
+        .manufacturer
+        .as_deref()
+        .unwrap_or_default()
+        .to_lowercase();
+    name.contains("wing") || manufacturer.contains("wing")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn device(name: &str, manufacturer: Option<&str>) -> InputDeviceInfo {
+        InputDeviceInfo {
+            id: name.to_lowercase(),
+            name: name.into(),
+            is_default: false,
+            channels: 2,
+            default_sample_rate: 48_000,
+            sample_format: "F32".into(),
+            manufacturer: manufacturer.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn detects_wing_usb_audio_by_name_or_manufacturer() {
+        assert!(is_wing_audio_device(&device("WING USB Audio", None)));
+        assert!(is_wing_audio_device(&device(
+            "USB Audio",
+            Some("Behringer WING")
+        )));
+        assert!(!is_wing_audio_device(&device(
+            "MacBook Pro Microphone",
+            Some("Apple Inc.")
+        )));
+        assert!(!is_wing_audio_device(&device("BlackHole 16ch", None)));
+    }
+
+    #[test]
+    fn wing_rta_frame_becomes_a_measurement_frame() {
+        let frame = RtaFrame {
+            bands_db: (0..120).map(|i| -70.0 + i as f64 * 0.25).collect(),
+            input_db: -24.0,
+            seq: 7,
+        };
+        let spectrum = rta_spectrum_frame(&frame, 11).expect("valid RTA frame converts");
+        assert_eq!(spectrum.seq, 11);
+        assert_eq!(spectrum.bands_db.len(), THIRD_OCTAVE_CENTERS.len());
+        assert_eq!(spectrum.hires_db.len(), hires_frequencies().len());
+        assert!(spectrum.bands_db.iter().all(|db| db.is_finite()));
+        assert!(spectrum.hires_db.iter().all(|db| db.is_finite()));
+        assert!((spectrum.broadband[0] + 24.0).abs() < 1e-9);
+        assert!(!spectrum.clipped);
+    }
+
+    #[test]
+    fn wing_rta_frame_rejects_wrong_band_count() {
+        let frame = RtaFrame {
+            bands_db: vec![-60.0; 119],
+            input_db: -20.0,
+            seq: 1,
+        };
+        assert!(rta_spectrum_frame(&frame, 1).is_none());
+    }
 }

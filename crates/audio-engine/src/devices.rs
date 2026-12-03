@@ -1,5 +1,7 @@
-//! Input-device enumeration. These are capture endpoints, not WING channels:
-//! the app never assumes that a console strip is audible to the Mac.
+//! Input-device enumeration. With the intended rig the capture endpoint is the
+//! WING's USB audio interface, whose channels carry WING input channels. The app
+//! still enumerates every CoreAudio input so another interface can be used, and
+//! never assumes that a console strip is audible without an explicit selection.
 
 use cpal::traits::{DeviceTrait, HostTrait};
 use serde::{Deserialize, Serialize};

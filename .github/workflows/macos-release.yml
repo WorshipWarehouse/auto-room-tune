@@ -1,0 +1,136 @@
+name: macOS release
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: macos-14
+    env:
+      APP_NAME: "WING AutoEQ"
+      MACOS_CERT_P12: ${{ secrets.MACOS_CERT_P12 }}
+      MACOS_CERT_P12_PASSWORD: ${{ secrets.MACOS_CERT_P12_PASSWORD }}
+      APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+      APPLE_API_ISSUER_ID: ${{ secrets.APPLE_API_ISSUER_ID }}
+      APPLE_API_KEY_P8: ${{ secrets.APPLE_API_KEY_P8 }}
+
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Run tests
+        run: cargo test --workspace
+
+      - name: Configure Developer ID signing
+        id: signing
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -z "${MACOS_CERT_P12:-}" ]]; then
+            echo "mode=adhoc" >> "$GITHUB_OUTPUT"
+            echo "::warning::MACOS_CERT_P12 is not configured; packaging an ad-hoc build. It will not pass Gatekeeper when downloaded."
+            exit 0
+          fi
+
+          KEYCHAIN="$RUNNER_TEMP/wing-autoeq-signing.keychain-db"
+          KEYCHAIN_PASSWORD="$(uuidgen)"
+          CERT_PATH="$RUNNER_TEMP/developer-id.p12"
+
+          printf '%s' "$MACOS_CERT_P12" | base64 -D > "$CERT_PATH"
+          security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN"
+          security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
+          security import "$CERT_PATH" \
+            -P "$MACOS_CERT_P12_PASSWORD" \
+            -A -t cert -f pkcs12 -k "$KEYCHAIN"
+          security set-key-partition-list \
+            -S apple-tool:,apple: -s -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN" >/dev/null
+          security list-keychains -d user -s "$KEYCHAIN" login.keychain-db
+
+          IDENTITY="$(security find-identity -v -p codesigning "$KEYCHAIN" \
+            | sed -n 's/.*"\(Developer ID Application:.*\)"/\1/p' | head -n 1)"
+          if [[ -z "$IDENTITY" ]]; then
+            echo "::error::No Developer ID Application identity was found in MACOS_CERT_P12."
+            exit 1
+          fi
+          echo "identity=$IDENTITY" >> "$GITHUB_OUTPUT"
+          echo "mode=developer-id" >> "$GITHUB_OUTPUT"
+
+      - name: Package app
+        env:
+          MACOS_SIGNING_IDENTITY: ${{ steps.signing.outputs.identity }}
+        run: ./scripts/package_macos.sh
+
+      - name: Verify bundled executable
+        run: |
+          set -euo pipefail
+          "./outputs/WING AutoEQ.app/Contents/MacOS/wing-autoeq" --selftest
+
+      - name: Notarize and staple
+        if: steps.signing.outputs.identity != ''
+        shell: bash
+        env:
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER_ID: ${{ secrets.APPLE_API_ISSUER_ID }}
+          APPLE_API_KEY_P8: ${{ secrets.APPLE_API_KEY_P8 }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${APPLE_API_KEY_ID:-}" || -z "${APPLE_API_ISSUER_ID:-}" || -z "${APPLE_API_KEY_P8:-}" ]]; then
+            echo "::error::Developer ID signing is configured but notarization credentials are missing. A release must be notarized to pass Gatekeeper."
+            exit 1
+          fi
+
+          KEY_FILE="$RUNNER_TEMP/AuthKey.p8"
+          printf '%s' "$APPLE_API_KEY_P8" > "$KEY_FILE"
+          chmod 600 "$KEY_FILE"
+          ZIP="$(find outputs -maxdepth 1 -name '*.zip' -print -quit)"
+          if [[ -z "$ZIP" ]]; then
+            echo "::error::No release archive found to notarize."
+            exit 1
+          fi
+
+          xcrun notarytool submit "$ZIP" \
+            --key "$KEY_FILE" \
+            --key-id "$APPLE_API_KEY_ID" \
+            --issuer "$APPLE_API_ISSUER_ID" \
+            --wait
+          xcrun stapler staple "outputs/WING AutoEQ.app"
+          xcrun stapler validate "outputs/WING AutoEQ.app"
+          spctl --assess --type execute --verbose=4 "outputs/WING AutoEQ.app"
+
+          # The ticket is added to the app after the first archive was made.
+          rm -f "$ZIP"
+          ditto -c -k --norsrc --noextattr --keepParent "outputs/WING AutoEQ.app" "$ZIP"
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: WING-AutoEQ-macOS
+          path: outputs/*.zip
+          if-no-files-found: error
+
+      - name: Publish tagged release
+        if: startsWith(github.ref, 'refs/tags/')
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" outputs/*.zip --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" outputs/*.zip \
+              --title "$GITHUB_REF_NAME" --generate-notes --verify-tag
+          fi

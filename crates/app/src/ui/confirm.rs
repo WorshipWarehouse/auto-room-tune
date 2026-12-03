@@ -24,16 +24,16 @@ impl AutoEqApp {
                     );
                     ui.add_space(6.0);
                     checklist(ui, "WING connected", self.identity.is_some());
-                    checklist(ui, "Audio input running", self.audio_status.running);
+                    checklist(ui, "WING USB input running", self.audio_status.running);
                     checklist(ui, "Destination selected", self.destination.is_some());
                     checklist(ui, "31-band GEQ read", self.geq_current.is_some());
-                    checklist(ui, "Target curve valid", self.target.validate().is_ok());
+                    checklist(ui, "Goal valid", self.target.validate().is_ok());
                     ui.add_space(8.0);
                     ui.label(
                         RichText::new(
-                            "The WING oscillator will be unmuted and the main system will produce \
-                             noise for the selected averaging time. The button below is the \
-                             confirmation. Stop Measurement mutes the oscillator immediately.",
+                            "The WING oscillator will be unmuted and the PA will produce noise for \
+                             the selected averaging time. The button below is the confirmation. \
+                             Stop Measurement mutes the oscillator immediately.",
                         )
                         .size(11.0)
                         .color(WARN),
@@ -41,8 +41,10 @@ impl AutoEqApp {
                     ui.add_space(8.0);
                     ui.label(
                         RichText::new(
-                            "The app will also verify that the destination insert points at the \
-                             selected GEQ and that the oscillator feeds a console channel.",
+                            "The app verifies that the destination insert points at the selected \
+                             GEQ and that the oscillator feeds a console channel. The measurement \
+                             mic must be connected to a WING input and carried by the WING USB \
+                             input.",
                         )
                         .size(11.0)
                         .color(MUTED),
@@ -50,6 +52,119 @@ impl AutoEqApp {
                     ui.add_space(10.0);
                     ui.horizontal(|ui| {
                         if ui.add(accent_button("Start noise + measure")).clicked() {
+                            accept = true;
+                        }
+                        if ui.button("Cancel").clicked() {
+                            cancel = true;
+                        }
+                    });
+                }
+                Confirm::AutoTune => {
+                    ui.label(
+                        RichText::new("Run the room tune automatically?")
+                            .strong()
+                            .size(15.0),
+                    );
+                    ui.add_space(6.0);
+                    checklist(ui, "WING connected", self.identity.is_some());
+                    checklist(ui, "WING RTA streaming", self.rta_frame.is_some());
+                    checklist(ui, "Destination selected", self.destination.is_some());
+                    checklist(ui, "31-band GEQ read", self.geq_current.is_some());
+                    checklist(ui, "Goal valid", self.target.validate().is_ok());
+                    ui.add_space(8.0);
+                    ui.label(
+                        RichText::new(format!(
+                            "The app will take over the WING input gain, oscillator level and RTA \
+                             source, then run up to {} measure → correct → verify passes toward \
+                             {}. Each GEQ write is snapshotted and verified. The oscillator is \
+                             muted and the RTA settings are restored when it finishes.",
+                            self.settings.auto_passes.clamp(1, 5),
+                            self.goal_label()
+                        ))
+                        .size(11.5)
+                        .color(WARN),
+                    );
+                    ui.add_space(6.0);
+                    ui.label(
+                        RichText::new(
+                            "You can leave the room. When the run is complete, macOS will show a \
+                             notification. Stop the run at any time from Start or Measure; the \
+                             test noise stops immediately.",
+                        )
+                        .size(11.0)
+                        .color(MUTED),
+                    );
+                    ui.add_space(10.0);
+                    ui.horizontal(|ui| {
+                        if ui.add(accent_button("Start automatic tune")).clicked() {
+                            accept = true;
+                        }
+                        if ui.button("Cancel").clicked() {
+                            cancel = true;
+                        }
+                    });
+                }
+                Confirm::Balance => {
+                    ui.label(
+                        RichText::new("Check left/right speaker balance?")
+                            .strong()
+                            .size(15.0),
+                    );
+                    ui.add_space(6.0);
+                    ui.label(
+                        RichText::new(format!(
+                            "The test noise will play while the app pans the oscillator-fed channel(s) \
+                             {} hard left, then hard right. It averages the microphone level on each \
+                             side and restores the original pans. Keep the room quiet and the mic in \
+                             one fixed position.",
+                            self.routed_channels
+                                .iter()
+                                .map(|c| format!("CH{c}"))
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        ))
+                        .size(11.5)
+                        .color(WARN),
+                    );
+                    ui.add_space(6.0);
+                    ui.label(
+                        RichText::new(
+                            "This is a measurement of relative level at the microphone, not an SPL \
+                             calibration. It assumes the oscillator-fed channels reach the left and \
+                             right speakers separately.",
+                        )
+                        .size(11.0)
+                        .color(MUTED),
+                    );
+                    ui.add_space(10.0);
+                    ui.horizontal(|ui| {
+                        if ui.add(accent_button("Start balance check")).clicked() {
+                            accept = true;
+                        }
+                        if ui.button("Cancel").clicked() {
+                            cancel = true;
+                        }
+                    });
+                }
+                Confirm::MainBalance(balance) => {
+                    ui.label(
+                        RichText::new("Adjust the WING main balance?")
+                            .strong()
+                            .size(15.0),
+                    );
+                    ui.add_space(6.0);
+                    ui.label(
+                        RichText::new(format!(
+                            "Main 1 balance will be set to {balance:+.1} dB. This is a console \
+                             write. Negative balance is assumed to attenuate the right side; verify \
+                             the direction on the console before relying on it."
+                        ))
+                        .size(11.5)
+                        .color(WARN),
+                    );
+                    ui.add_space(10.0);
+                    ui.horizontal(|ui| {
+                        if ui.add(accent_button("Set main balance")).clicked() {
                             accept = true;
                         }
                         if ui.button("Cancel").clicked() {
@@ -185,6 +300,15 @@ impl AutoEqApp {
             self.confirm = None;
             match confirm {
                 Confirm::StartMeasurement => self.begin_measurement(),
+                Confirm::AutoTune => self.begin_auto_tune(),
+                Confirm::Balance => self.begin_balance_check(),
+                Confirm::MainBalance(balance) => {
+                    self.ensure_writes();
+                    self.wing.send(WingCommand::SetMainBalance(balance));
+                    self.ok(format!(
+                        "Setting the WING main balance to {balance:+.1} dB…"
+                    ));
+                }
                 Confirm::StartOscillator => self.begin_test_oscillator(),
                 Confirm::ApplyEq => self.begin_apply(),
                 Confirm::Restore {

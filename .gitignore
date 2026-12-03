@@ -4,3 +4,4 @@
 /propmap.jsonl
 .DS_Store
 /tmp
+/outputs/*.zip

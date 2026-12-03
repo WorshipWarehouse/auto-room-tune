@@ -18,7 +18,7 @@
 mod transport;
 
 pub use transport::{
-    DiscoveredConsole, LibwingTransport, NodeDefInfo, NodeKind, NodeValue, WingTransport,
+    DiscoveredConsole, LibwingTransport, NodeDefInfo, NodeKind, NodeValue, RtaFrame, WingTransport,
 };
 
 #[cfg(test)]
@@ -245,6 +245,18 @@ pub struct GeqWriteReceipt {
     pub point: InsertPoint,
 }
 
+/// The console-global RTA display configuration. The app changes this only
+/// while a network measurement is running and restores the captured values
+/// afterwards.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RtaConfig {
+    pub source: i32,
+    pub tap: String,
+    pub detector: String,
+    pub auto_gain: i32,
+    pub decay: String,
+}
+
 #[derive(Clone, Debug)]
 struct GeqNodes {
     band_ids: [i32; BAND_COUNT],
@@ -340,6 +352,19 @@ impl<T: WingTransport> WingController<T> {
 
     pub fn ping(&mut self) -> Result<(), WingError> {
         self.read_string("/$syscfg/consolename").map(|_| ())
+    }
+
+    pub fn set_rta_channel(&mut self, channel: u8) -> Result<(), WingError> {
+        if !(1..=48).contains(&channel) {
+            return Err(WingError::InvalidValue(format!(
+                "WING input channel {channel}"
+            )));
+        }
+        self.transport.set_rta_channel(channel)
+    }
+
+    pub fn read_rta(&mut self) -> Result<RtaFrame, WingError> {
+        self.transport.read_rta()
     }
 
     // ----------------------------------------------------------------- paths
@@ -986,6 +1011,172 @@ impl<T: WingTransport> WingController<T> {
             }
         }
         Ok(out)
+    }
+
+    // --------------------------------------------------------------- RTA /
+    // preamp / balance
+
+    pub fn read_input_gain(&mut self, channel: u8) -> Result<f64, WingError> {
+        if !(1..=CHANNEL_PROBE_MAX).contains(&channel) {
+            return Err(WingError::InvalidValue(format!(
+                "WING input channel {channel}"
+            )));
+        }
+        self.read_float(&format!("/ch/{channel}/in/set/$g"))
+    }
+
+    pub fn set_input_gain(&mut self, channel: u8, gain_db: f64) -> Result<f64, WingError> {
+        if !self.writes_enabled {
+            return Err(WingError::WritesDisabled);
+        }
+        if !(1..=CHANNEL_PROBE_MAX).contains(&channel) {
+            return Err(WingError::InvalidValue(format!(
+                "WING input channel {channel}"
+            )));
+        }
+        let gain = ((gain_db * 2.0).round() / 2.0).clamp(-3.0, 45.5);
+        let id = self.id_of(&format!("/ch/{channel}/in/set/$g"))?;
+        self.write_float_verified(id, gain, 0.26, "input preamp gain")?;
+        self.read_input_gain(channel)
+    }
+
+    pub fn read_channel_pan(&mut self, channel: u8) -> Result<f64, WingError> {
+        if !(1..=CHANNEL_PROBE_MAX).contains(&channel) {
+            return Err(WingError::InvalidValue(format!(
+                "WING input channel {channel}"
+            )));
+        }
+        self.read_float(&format!("/ch/{channel}/pan"))
+    }
+
+    pub fn set_channel_pan(&mut self, channel: u8, pan: f64) -> Result<f64, WingError> {
+        if !self.writes_enabled {
+            return Err(WingError::WritesDisabled);
+        }
+        if !(1..=CHANNEL_PROBE_MAX).contains(&channel) {
+            return Err(WingError::InvalidValue(format!(
+                "WING input channel {channel}"
+            )));
+        }
+        let pan = pan.round().clamp(-100.0, 100.0);
+        let id = self.id_of(&format!("/ch/{channel}/pan"))?;
+        self.write_float_verified(id, pan, 1.1, "channel pan")?;
+        self.read_channel_pan(channel)
+    }
+
+    pub fn read_main_balance(&mut self) -> Result<f64, WingError> {
+        self.read_float("/main/1/in/set/bal")
+    }
+
+    pub fn set_main_balance(&mut self, balance_db: f64) -> Result<f64, WingError> {
+        if !self.writes_enabled {
+            return Err(WingError::WritesDisabled);
+        }
+        let balance = (balance_db * 10.0).round() / 10.0;
+        let balance = balance.clamp(-9.0, 9.0);
+        let id = self.id_of("/main/1/in/set/bal")?;
+        self.write_float_verified(id, balance, 0.11, "main balance")?;
+        self.read_main_balance()
+    }
+
+    pub fn read_rta_config(&mut self) -> Result<RtaConfig, WingError> {
+        Ok(RtaConfig {
+            source: self.read_int("/cfg/rta/rtasrc")?,
+            tap: self.read_string("/cfg/rta/rtatap")?,
+            detector: self.read_string("/cfg/rta/rtadet")?,
+            auto_gain: self.read_int("/cfg/rta/rtaauto")?,
+            decay: self.read_string("/cfg/rta/rtadecay")?,
+        })
+    }
+
+    /// Point the console RTA at the measurement input for the duration of a
+    /// network measurement. Returns the previous configuration so the caller
+    /// can restore it when the measurement stops.
+    pub fn configure_rta_measurement(&mut self, channel: u8) -> Result<RtaConfig, WingError> {
+        if !self.writes_enabled {
+            return Err(WingError::WritesDisabled);
+        }
+        if !(1..=CHANNEL_PROBE_MAX).contains(&channel) {
+            return Err(WingError::InvalidValue(format!(
+                "WING input channel {channel}"
+            )));
+        }
+        let previous = self.read_rta_config()?;
+        let applied = (|| -> Result<(), WingError> {
+            self.write_int_verified("/cfg/rta/rtasrc", channel as i32, "RTA source")?;
+            self.write_string_verified("/cfg/rta/rtatap", "IN", "RTA source tap")?;
+            self.write_string_verified("/cfg/rta/rtadet", "AVG", "RTA detector")?;
+            self.write_int_verified("/cfg/rta/rtaauto", 0, "RTA auto gain")?;
+            self.write_string_verified("/cfg/rta/rtadecay", "SLOW", "RTA decay")?;
+            let verify = self.read_rta_config()?;
+            if verify.source != channel as i32
+                || !verify.tap.eq_ignore_ascii_case("IN")
+                || !verify.detector.eq_ignore_ascii_case("AVG")
+            {
+                return Err(WingError::WriteVerificationText {
+                    parameter: "RTA measurement configuration".into(),
+                    wrote: format!("CH{channel} / IN / AVG"),
+                    read: format!("{} / {} / {}", verify.source, verify.tap, verify.detector),
+                });
+            }
+            Ok(())
+        })();
+        if let Err(error) = applied {
+            // A partial RTA configuration is worse than a refused measurement:
+            // put the console back before reporting the failure.
+            return match self.restore_rta_config(&previous) {
+                Ok(()) => Err(error),
+                Err(restore) => Err(WingError::Transport(format!(
+                    "{error}; restoring the previous RTA configuration failed: {restore}"
+                ))),
+            };
+        }
+        Ok(previous)
+    }
+
+    pub fn restore_rta_config(&mut self, config: &RtaConfig) -> Result<(), WingError> {
+        if !self.writes_enabled {
+            return Err(WingError::WritesDisabled);
+        }
+        self.write_int_verified("/cfg/rta/rtasrc", config.source, "RTA source")?;
+        self.write_string_verified("/cfg/rta/rtatap", &config.tap, "RTA source tap")?;
+        self.write_string_verified("/cfg/rta/rtadet", &config.detector, "RTA detector")?;
+        self.write_int_verified("/cfg/rta/rtaauto", config.auto_gain, "RTA auto gain")?;
+        self.write_string_verified("/cfg/rta/rtadecay", &config.decay, "RTA decay")?;
+        Ok(())
+    }
+
+    fn write_int_verified(&mut self, path: &str, value: i32, label: &str) -> Result<(), WingError> {
+        let id = self.id_of(path)?;
+        self.transport.write_int(id, value)?;
+        let read = self.read_int(path)?;
+        if read != value {
+            return Err(WingError::WriteVerification {
+                parameter: label.into(),
+                wrote: value as f64,
+                read: read as f64,
+            });
+        }
+        Ok(())
+    }
+
+    fn write_string_verified(
+        &mut self,
+        path: &str,
+        value: &str,
+        label: &str,
+    ) -> Result<(), WingError> {
+        let id = self.id_of(path)?;
+        self.transport.write_string(id, value)?;
+        let read = self.read_string(path)?;
+        if !read.eq_ignore_ascii_case(value) {
+            return Err(WingError::WriteVerificationText {
+                parameter: label.into(),
+                wrote: value.into(),
+                read,
+            });
+        }
+        Ok(())
     }
 
     fn id_of(&self, path: &str) -> Result<i32, WingError> {

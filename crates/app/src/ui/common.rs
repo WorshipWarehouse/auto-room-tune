@@ -26,20 +26,36 @@ pub(crate) fn configure_style(ctx: &egui::Context) {
 }
 
 pub(crate) fn page_title(ui: &mut egui::Ui, title: &str, subtitle: &str) {
-    ui.label(RichText::new(title).size(22.0).strong().color(TEXT));
+    ui.label(RichText::new(title).size(20.0).strong().color(TEXT));
     ui.label(RichText::new(subtitle).size(11.0).color(MUTED));
-    ui.add_space(12.0);
+    ui.add_space(10.0);
 }
 
 pub(crate) fn card(ui: &mut egui::Ui, title: &str, add: impl FnOnce(&mut egui::Ui)) {
     egui::Frame::new()
         .fill(PANEL)
         .stroke(Stroke::new(1.0, BORDER))
-        .corner_radius(6.0)
-        .inner_margin(egui::Margin::same(12))
+        .corner_radius(7.0)
+        .inner_margin(egui::Margin::same(14))
         .show(ui, |ui| {
+            // Frame::show otherwise shrinks to the widest child, which left the
+            // pages with ragged card edges. Claim the column width so every
+            // card lines up at both supported window sizes.
+            ui.set_min_width(ui.available_width());
             ui.label(RichText::new(title).size(12.0).strong().color(TEXT));
             ui.add_space(6.0);
+            add(ui);
+        });
+}
+
+pub(crate) fn highlight_card(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
+    egui::Frame::new()
+        .fill(PANEL_ALT)
+        .stroke(Stroke::new(1.0, ACCENT.gamma_multiply(0.55)))
+        .corner_radius(8.0)
+        .inner_margin(egui::Margin::same(16))
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
             add(ui);
         });
 }
@@ -50,22 +66,24 @@ pub(crate) fn accent_button(text: &str) -> egui::Button<'static> {
         .stroke(Stroke::new(1.0, ACCENT.gamma_multiply(0.6)))
 }
 
-pub(crate) fn kv(ui: &mut egui::Ui, key: &str, value: &str) {
-    ui.horizontal(|ui| {
-        ui.label(RichText::new(key).size(11.0).color(MUTED));
-        ui.label(RichText::new(value).size(12.0).color(TEXT));
-    });
-}
-
 pub(crate) fn status_chip(ui: &mut egui::Ui, ok: bool, text: String) {
-    ui.horizontal(|ui| {
-        ui.label(
-            RichText::new("●")
-                .size(11.0)
-                .color(if ok { OK } else { DANGER }),
-        );
-        ui.label(RichText::new(text).size(10.5).color(MUTED));
-    });
+    // Allocate the full chip explicitly. Nested layouts inside a right-to-left
+    // row can report a zero width, which makes consecutive chips overlap.
+    let font = FontId::proportional(10.5);
+    let galley = ui.painter().layout_no_wrap(text, font, MUTED);
+    let width = 16.0 + galley.size().x;
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 18.0), Sense::hover());
+    let painter = ui.painter();
+    painter.circle_filled(
+        Pos2::new(rect.left() + 4.0, rect.center().y),
+        3.2,
+        if ok { OK } else { DANGER },
+    );
+    painter.galley(
+        Pos2::new(rect.left() + 12.0, rect.center().y - galley.size().y / 2.0),
+        galley,
+        MUTED,
+    );
 }
 
 pub(crate) fn empty_graph(ui: &mut egui::Ui, title: &str, detail: &str) {

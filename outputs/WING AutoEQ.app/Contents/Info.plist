@@ -27,6 +27,6 @@
     <key>NSHumanReadableCopyright</key>
     <string>Copyright (C) 2026 Auto Room Tune contributors. GPL-3.0-only.</string>
     <key>NSMicrophoneUsageDescription</key>
-    <string>WING AutoEQ records microphone input to measure room response.</string>
+    <string>WING AutoEQ captures the WING USB audio input to measure room response.</string>
 </dict>
 </plist>

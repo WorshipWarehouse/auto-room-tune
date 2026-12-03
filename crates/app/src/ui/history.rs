@@ -4,18 +4,19 @@ use eframe::egui;
 use egui::*;
 
 impl AutoEqApp {
-    pub(crate) fn ui_results(&mut self, ui: &mut egui::Ui) {
+    pub(crate) fn ui_history(&mut self, ui: &mut egui::Ui) {
         page_title(
             ui,
-            "Results",
-            "Measurements, verified GEQ snapshots and AutoEQ history, stored locally.",
+            "History",
+            "Measurements, GEQ snapshots and corrections, stored on this Mac.",
         );
 
-        if let Some(receipt) = &self.last_receipt {
-            card(ui, "Last verified write", |ui| {
+        if let Some(receipt) = self.last_receipt.clone() {
+            highlight_card(ui, |ui| {
+                ui.label(RichText::new("LAST WRITE").size(9.5).strong().color(OK));
                 ui.label(
                     RichText::new(format!(
-                        "FX{} via {} {} · {} band(s) changed · restored snapshot available",
+                        "FX{} via {} {} · {} band(s) changed · undo available",
                         receipt.slot,
                         receipt.destination,
                         receipt.point,
@@ -24,17 +25,16 @@ impl AutoEqApp {
                     .size(11.0)
                     .color(TEXT),
                 );
-                ui.horizontal(|ui| {
-                    if ui.button("Undo last write").clicked() {
-                        self.confirm = Some(Confirm::Restore {
-                            slot: receipt.slot,
-                            state: receipt.before.clone(),
-                            destination: receipt.destination,
-                            point: receipt.point,
-                            note: "Undo the last GEQ write".into(),
-                        });
-                    }
-                });
+                ui.add_space(4.0);
+                if ui.small_button("Undo last write").clicked() {
+                    self.confirm = Some(Confirm::Restore {
+                        slot: receipt.slot,
+                        state: receipt.before.clone(),
+                        destination: receipt.destination,
+                        point: receipt.point,
+                        note: "Undo the last GEQ write".into(),
+                    });
+                }
             });
             ui.add_space(8.0);
         }
@@ -77,7 +77,7 @@ impl AutoEqApp {
                         if let Some(target) = record.target {
                             self.target = target;
                         }
-                        self.tab = Tab::AutoEq;
+                        self.tab = Tab::Tune;
                     }
                 });
             }
@@ -122,7 +122,7 @@ impl AutoEqApp {
         });
 
         ui.add_space(8.0);
-        card(ui, "AutoEQ history", |ui| {
+        card(ui, "Corrections", |ui| {
             if self.results.is_empty() {
                 ui.label(RichText::new("No corrections generated yet.").color(MUTED));
             }

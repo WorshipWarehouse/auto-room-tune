@@ -26,3 +26,6 @@ serde_json.workspace = true
 time.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
+
+[build-dependencies]
+cc = "1"

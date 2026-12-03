@@ -5,7 +5,9 @@ use std::collections::HashMap;
 
 use geq::BAND_PARAMS;
 
-use crate::transport::{DiscoveredConsole, NodeDefInfo, NodeKind, NodeValue, WingTransport};
+use crate::transport::{
+    DiscoveredConsole, NodeDefInfo, NodeKind, NodeValue, RtaFrame, WingTransport,
+};
 use crate::WingError;
 
 pub struct MockTransport {
@@ -304,5 +306,13 @@ impl WingTransport for MockTransport {
         self.writes.push((id, NodeValue::Integer(value)));
         self.values.insert(id, NodeValue::Integer(value));
         Ok(())
+    }
+
+    fn set_rta_channel(&mut self, _channel: u8) -> Result<(), WingError> {
+        Ok(())
+    }
+
+    fn read_rta(&mut self) -> Result<RtaFrame, WingError> {
+        Err(WingError::Timeout)
     }
 }

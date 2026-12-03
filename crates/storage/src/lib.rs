@@ -44,12 +44,30 @@ pub enum StorageError {
 
 pub type Result<T> = std::result::Result<T, StorageError>;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MeasurementSource {
+    /// WING RTA streamed over the native network protocol. No USB cable.
+    WingNetwork,
+    /// CoreAudio capture from the WING USB interface (fallback).
+    UsbAudio,
+}
+
+impl Default for MeasurementSource {
+    fn default() -> Self {
+        Self::WingNetwork
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppSettings {
     pub wing_host: String,
     pub audio_device: Option<String>,
     pub input_channel: usize,
+    pub measurement_source: MeasurementSource,
+    /// WING input channel carrying the reference microphone (1-based).
+    pub mic_channel: u8,
+    pub auto_passes: u8,
     pub oscillator_index: u8,
     pub oscillator_mode: String,
     pub oscillator_level_db: f64,
@@ -71,6 +89,9 @@ impl Default for AppSettings {
             wing_host: String::new(),
             audio_device: None,
             input_channel: 0,
+            measurement_source: MeasurementSource::WingNetwork,
+            mic_channel: 1,
+            auto_passes: 3,
             oscillator_index: 1,
             oscillator_mode: "PINK".into(),
             oscillator_level_db: -20.0,

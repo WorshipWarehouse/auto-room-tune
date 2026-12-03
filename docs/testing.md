@@ -7,11 +7,11 @@ cd wing-autoeq
 cargo test --workspace
 ```
 
-Current result: **91 passed, 0 failed**.
+Current result: **99 passed, 0 failed**.
 
 | Area | Tests | What is covered |
 |---|---:|---|
-| `app` | 8 | measurement routing binding; apply-versus-restore completion semantics |
+| `app` | 14 | measurement routing binding; apply-versus-restore completion semantics; WING USB device detection; permission-state mapping; capture-error classification; WING RTA-to-spectrum conversion |
 | `audio-engine` unit | 5 | weighting, IEC bands, FFT analyser, calibration |
 | `audio-engine` parity | 3 | 31 bands, 240 hires points, A/B/C/Z vs C++ |
 | `geq` | 10 | centres, quantisation, flatness, cascade, influence matrix, TRU |
@@ -19,7 +19,7 @@ Current result: **91 passed, 0 failed**.
 | `optimizer` | 13 | error metrics, smoothing, limits, nulls, prediction |
 | `storage` | 11 | settings, curves, measurements, snapshots, atomic files, IDs |
 | `target-curves` | 8 | interpolation, CSV, validation, editing |
-| `wing-controller` | 17 | mock discovery, inventory, GEQ mapping, read-only gate, stale-state refusal for apply/restore, verified writes, rollback, oscillator |
+| `wing-controller` | 19 | mock discovery, inventory, GEQ mapping, read-only gate, stale-state refusal for apply/restore, verified writes, rollback, oscillator, RTA decoding |
 
 The mock console is compiled only under `#[cfg(test)]`; it cannot appear in the
 running application. There is no demo mode and no synthetic "live" data.
@@ -59,10 +59,14 @@ live connectivity.
 
 - No physical WING was connected.
 - No real microphone or loudspeaker measurement was taken.
-- The GUI was started (event loop stayed alive, no startup panic) but not visually
-  inspected or clicked through.
+- The GUI was launched and all five pages were visually inspected at 1120×720
+  and 1460×960 content sizes. The larger pass used a temporary 1680×1050 display
+  mode and auto-hidden Dock; both were restored. Populated result states,
+  dialogs, scrolling, target editing and target dragging remain unverified.
 - Target-point dragging was compiled but not exercised.
-- No signed/notarised `.app` was produced.
+- No Developer ID-signed or notarised `.app` has been produced or verified. The
+  release workflow and packaging script exist, but the signing secrets are not
+  configured on this machine.
 
 These are limitations, not passing results. See `DEVELOPMENT.md`.
 
@@ -82,7 +86,8 @@ Run this on an unused output/insert, not a live PA. Keep monitor levels low.
 
 ### 2. Oscillator pass
 
-- [ ] Route OSC to an unused channel and confirm the app sees that channel.
+- [ ] Route OSC to an unused channel feeding the PA and confirm the app sees that
+  channel.
 - [ ] Start the oscillator from the app; confirm the console shows it unmuted.
 - [ ] Set level/mode; confirm the console matches.
 - [ ] Press Stop Measurement/Stop oscillator; confirm mute within one UI frame
@@ -93,8 +98,22 @@ Run this on an unused output/insert, not a live PA. Keep monitor levels low.
 
 ### 3. Measurement pass
 
+- [ ] Confirm the default source is **WING network · wireless** and no USB device
+  or microphone permission is required.
+- [ ] Confirm the console RTA source points at the selected mic input only during
+  a measurement and is restored afterwards, including after Stop and after a
+  failed measurement.
+- [ ] Confirm `/cfg/rta/rtasrc` readback rejects a console that overrides the
+  source mid-measurement.
+- [ ] Confirm the app reads the mic preamp gain, adjusts it into the −26…−8 dB
+  window, and raises oscillator level only when the preamp reaches an endpoint.
+- [ ] Select the WING USB input; confirm the app labels it and prefers it when no
+  device is saved.
+- [ ] Select the USB channel carrying the mic's WING input and confirm the app
+  receives signal.
 - [ ] Verify a flat electrical loopback is rejected.
-- [ ] Measure through a microphone and confirm level/clipping/stability checks.
+- [ ] Measure through the WING-connected microphone and confirm
+  level/clipping/stability checks.
 - [ ] Repeat the same measurement three times; compare band levels.
 - [ ] Confirm a rejected measurement cannot generate a correction.
 - [ ] Start a measurement, stop delivering audio frames, and confirm the UI
@@ -130,3 +149,22 @@ trusting AutoEQ output.
   numbers; do not present prediction as measured result.
 - [ ] Move the microphone a small distance and repeat to check that the correction
   is not over-fitted to one point.
+
+### 7. Automatic tune pass
+
+- [ ] Arm **Start automatic tune** once and confirm no further prompts appear.
+- [ ] Confirm gain setup, measurement, apply and verification run in order and the
+  pass counter matches the setting.
+- [ ] Confirm early stop when the response is within 1 dB RMS or stops improving.
+- [ ] Confirm the RTA source/decay and oscillator mute are restored on success,
+  on Stop, on a write failure and on a lost connection.
+- [ ] Confirm the macOS notification arrives and the app state shows the final
+  result when the operator is in another room.
+
+### 8. Speaker balance pass
+
+- [ ] Confirm oscillator-fed channels are panned hard left, then hard right, and
+  the original pan values are restored even after a failure.
+- [ ] Confirm the reported louder side matches an SPL meter or trusted reference.
+- [ ] Confirm a difference under 1 dB does not suggest a write.
+- [ ] Apply a suggested Main 1 balance; verify the sign and amount on the console.

@@ -4,12 +4,13 @@
 
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use geq::GeqState;
 use wing_controller::{
     ConsoleIdentity, Destination, DiscoveredConsole, GeqSlot, GeqWriteReceipt, InsertInfo,
-    InsertPoint, LibwingTransport, OscillatorState, StripInfo, WingController, WingError,
+    InsertPoint, LibwingTransport, OscillatorState, RtaConfig, RtaFrame, StripInfo, WingController,
+    WingError,
 };
 
 #[derive(Clone, Debug)]
@@ -18,6 +19,20 @@ pub struct OscillatorConfig {
     pub mode: String,
     pub frequency_hz: f64,
     pub level_db: f64,
+}
+
+#[derive(Clone, Debug)]
+pub struct BalanceResult {
+    pub left_db: f64,
+    pub right_db: f64,
+    pub channels: Vec<u8>,
+    pub main_balance_db: f64,
+}
+
+impl BalanceResult {
+    pub fn difference_db(&self) -> f64 {
+        self.right_db - self.left_db
+    }
 }
 
 pub enum WingCommand {
@@ -35,6 +50,24 @@ pub enum WingCommand {
     },
     ReadOscillator(u8),
     ReadOscillatorRouting,
+    SetRtaChannel(u8),
+    ReadRta,
+    RestoreRta(RtaConfig),
+    ReadInputGain(u8),
+    SetInputGain {
+        channel: u8,
+        gain_db: f64,
+    },
+    PrepareAuto {
+        rta_channel: u8,
+        oscillator: OscillatorConfig,
+    },
+    RunBalance {
+        channels: Vec<u8>,
+        oscillator: OscillatorConfig,
+        seconds: f64,
+    },
+    SetMainBalance(f64),
     ConfigureOscillator(OscillatorConfig),
     StartOscillator(u8),
     StopOscillator(u8),
@@ -44,6 +77,7 @@ pub enum WingCommand {
         destination: Destination,
         point: InsertPoint,
         oscillator: OscillatorConfig,
+        rta_channel: Option<u8>,
     },
     ApplyGeq {
         slot: u8,
@@ -98,11 +132,18 @@ pub enum WingEvent {
     DestinationVerified(Result<InsertInfo, String>),
     Oscillator(Result<OscillatorState, String>),
     OscillatorRouting(Result<Vec<u8>, String>),
+    RtaFrame(RtaFrame),
+    RtaRestored(Result<(), String>),
+    InputGain(Result<f64, String>),
+    AutoPrepared(Result<(RtaConfig, f64), String>),
+    BalanceMeasured(Result<BalanceResult, String>),
+    MainBalance(Result<f64, String>),
     MeasurementPrepared {
         slot: u8,
         geq: GeqState,
         oscillator: OscillatorState,
         routed_channels: Vec<u8>,
+        rta_previous: Option<RtaConfig>,
     },
     GeqApplied {
         kind: GeqWriteKind,
@@ -262,6 +303,71 @@ fn run(commands: Receiver<WingCommand>, events: Sender<WingEvent>) {
                 let result = controller.oscillator_routed_channels().map_err(err);
                 let _ = events.send(WingEvent::OscillatorRouting(result));
             }
+            WingCommand::SetRtaChannel(channel) => {
+                if let Err(e) = controller.set_rta_channel(channel) {
+                    let _ = events.send(WingEvent::Error(err(e)));
+                }
+            }
+            WingCommand::ReadRta => {
+                if let Ok(frame) = controller.read_rta() {
+                    let _ = events.send(WingEvent::RtaFrame(frame));
+                }
+            }
+            WingCommand::RestoreRta(config) => {
+                let result = controller.restore_rta_config(&config).map_err(err);
+                let _ = events.send(WingEvent::RtaRestored(result));
+            }
+            WingCommand::ReadInputGain(channel) => {
+                let result = controller.read_input_gain(channel).map_err(err);
+                let _ = events.send(WingEvent::InputGain(result));
+            }
+            WingCommand::SetInputGain { channel, gain_db } => {
+                let result = controller.set_input_gain(channel, gain_db).map_err(err);
+                let _ = events.send(WingEvent::InputGain(result));
+            }
+            WingCommand::PrepareAuto {
+                rta_channel,
+                oscillator,
+            } => {
+                let mut previous: Option<RtaConfig> = None;
+                let result = (|| {
+                    previous = Some(
+                        controller
+                            .configure_rta_measurement(rta_channel)
+                            .map_err(err)?,
+                    );
+                    let gain = controller.read_input_gain(rta_channel).map_err(err)?;
+                    controller
+                        .configure_oscillator(
+                            oscillator.index,
+                            &oscillator.mode,
+                            oscillator.frequency_hz,
+                            oscillator.level_db,
+                        )
+                        .map_err(err)?;
+                    controller.start_oscillator(oscillator.index).map_err(err)?;
+                    Ok((previous.clone().unwrap(), gain))
+                })();
+                if result.is_err() {
+                    let _ = controller.stop_oscillator(oscillator.index);
+                    if let Some(config) = previous {
+                        let _ = controller.restore_rta_config(&config);
+                    }
+                }
+                let _ = events.send(WingEvent::AutoPrepared(result));
+            }
+            WingCommand::RunBalance {
+                channels,
+                oscillator,
+                seconds,
+            } => {
+                let result = run_balance(&mut controller, &channels, &oscillator, seconds);
+                let _ = events.send(WingEvent::BalanceMeasured(result));
+            }
+            WingCommand::SetMainBalance(balance) => {
+                let result = controller.set_main_balance(balance).map_err(err);
+                let _ = events.send(WingEvent::MainBalance(result));
+            }
             WingCommand::ConfigureOscillator(config) => {
                 match controller.configure_oscillator(
                     config.index,
@@ -305,6 +411,7 @@ fn run(commands: Receiver<WingCommand>, events: Sender<WingEvent>) {
                 destination,
                 point,
                 oscillator,
+                rta_channel,
             } => {
                 let result = prepare_measurement(
                     &mut controller,
@@ -313,14 +420,16 @@ fn run(commands: Receiver<WingCommand>, events: Sender<WingEvent>) {
                     destination,
                     point,
                     &oscillator,
+                    rta_channel,
                 );
                 match result {
-                    Ok((geq, state, routed)) => {
+                    Ok((geq, state, routed, rta_previous)) => {
                         let _ = events.send(WingEvent::MeasurementPrepared {
                             slot,
                             geq,
                             oscillator: state,
                             routed_channels: routed,
+                            rta_previous,
                         });
                     }
                     Err(e) => {
@@ -373,7 +482,8 @@ fn prepare_measurement(
     destination: Destination,
     point: InsertPoint,
     oscillator: &OscillatorConfig,
-) -> Result<(GeqState, OscillatorState, Vec<u8>), String> {
+    rta_channel: Option<u8>,
+) -> Result<(GeqState, OscillatorState, Vec<u8>, Option<RtaConfig>), String> {
     if !controller.writes_enabled() {
         return Err("writes were not enabled for this action".into());
     }
@@ -391,24 +501,145 @@ fn prepare_measurement(
     let routed = controller.oscillator_routed_channels().map_err(err)?;
     if routed.is_empty() {
         return Err(
-            "no WING input channel is routed from the oscillator. Route OSC to the system's \
-             input on the console, then try again."
+            "no console channel is fed by the oscillator. Route OSC to a channel feeding the \
+             PA on the WING, then try again."
                 .into(),
         );
     }
-    controller
-        .configure_oscillator(
-            oscillator.index,
-            &oscillator.mode,
-            oscillator.frequency_hz,
-            oscillator.level_db,
-        )
-        .map_err(err)?;
-    match controller.start_oscillator(oscillator.index) {
-        Ok(state) => Ok((current, state, routed)),
+    let rta_previous = match rta_channel {
+        Some(channel) => Some(controller.configure_rta_measurement(channel).map_err(err)?),
+        None => None,
+    };
+    let prepared = (|| -> Result<OscillatorState, String> {
+        controller
+            .configure_oscillator(
+                oscillator.index,
+                &oscillator.mode,
+                oscillator.frequency_hz,
+                oscillator.level_db,
+            )
+            .map_err(err)?;
+        controller.start_oscillator(oscillator.index).map_err(err)
+    })();
+    match prepared {
+        Ok(state) => Ok((current, state, routed, rta_previous)),
         Err(e) => {
             let _ = controller.stop_oscillator(oscillator.index);
-            Err(err(e))
+            // The RTA was already repointed at the measurement input. Put it
+            // back before reporting the failure so a later attempt or an
+            // unrelated measurement is not left with the wrong source.
+            if let Some(previous) = rta_previous {
+                let _ = controller.restore_rta_config(&previous);
+            }
+            Err(e)
         }
     }
+}
+
+fn run_balance(
+    controller: &mut WingController<LibwingTransport>,
+    channels: &[u8],
+    oscillator: &OscillatorConfig,
+    seconds: f64,
+) -> Result<BalanceResult, String> {
+    if !controller.writes_enabled() {
+        return Err("writes were not enabled for the balance check".into());
+    }
+    if channels.is_empty() {
+        return Err(
+            "the WING oscillator is not routed to any channel. Check oscillator routing in Setup"
+                .into(),
+        );
+    }
+    let original = channels
+        .iter()
+        .map(|ch| {
+            controller
+                .read_channel_pan(*ch)
+                .map(|pan| (*ch, pan))
+                .map_err(err)
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    let seconds = seconds.clamp(1.0, 4.0);
+
+    let result = (|| -> Result<BalanceResult, String> {
+        controller
+            .configure_oscillator(
+                oscillator.index,
+                &oscillator.mode,
+                oscillator.frequency_hz,
+                oscillator.level_db,
+            )
+            .map_err(err)?;
+        controller.start_oscillator(oscillator.index).map_err(err)?;
+
+        let mut levels = Vec::new();
+        for pan in [-100.0, 100.0] {
+            for channel in channels {
+                controller.set_channel_pan(*channel, pan).map_err(err)?;
+            }
+            // Let the new pan and the WING meter detector settle before
+            // averaging. The RTA subscription itself is already running.
+            std::thread::sleep(Duration::from_millis(800));
+            levels.push(average_wing_input(controller, seconds)?);
+        }
+        let main_balance_db = controller.read_main_balance().map_err(err)?;
+        Ok(BalanceResult {
+            left_db: levels[0],
+            right_db: levels[1],
+            channels: channels.to_vec(),
+            main_balance_db,
+        })
+    })();
+
+    let _ = controller.stop_oscillator(oscillator.index);
+    let mut restore_error = None;
+    for (channel, pan) in &original {
+        if let Err(e) = controller.set_channel_pan(*channel, *pan) {
+            restore_error = Some(err(e));
+        }
+    }
+    match (result, restore_error) {
+        (Ok(mut balance), None) => {
+            balance.main_balance_db = controller
+                .read_main_balance()
+                .unwrap_or(balance.main_balance_db);
+            Ok(balance)
+        }
+        (Ok(_), Some(e)) => Err(format!(
+            "the balance was measured but the original channel pans could not be restored: {e}"
+        )),
+        (Err(e), None) => Err(e),
+        (Err(e), Some(restore)) => {
+            Err(format!("{e}; restoring the channel pans failed: {restore}"))
+        }
+    }
+}
+
+fn average_wing_input(
+    controller: &mut WingController<LibwingTransport>,
+    seconds: f64,
+) -> Result<f64, String> {
+    let deadline = Instant::now() + Duration::from_secs_f64(seconds);
+    let mut last_seq = 0u64;
+    let mut power = 0.0;
+    let mut count = 0usize;
+    while Instant::now() < deadline {
+        match controller.read_rta() {
+            Ok(frame) if frame.seq != last_seq && frame.input_db.is_finite() => {
+                last_seq = frame.seq;
+                power += 10f64.powf(frame.input_db / 10.0);
+                count += 1;
+            }
+            Ok(_) => {}
+            Err(_) => {}
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    if count < 5 {
+        return Err(
+            "the WING RTA did not deliver enough level frames for the balance check".into(),
+        );
+    }
+    Ok(10.0 * (power / count as f64).max(1e-12).log10())
 }

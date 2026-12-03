@@ -4,12 +4,40 @@ use eframe::egui;
 use egui::*;
 
 impl AutoEqApp {
-    pub(crate) fn ui_target(&mut self, ui: &mut egui::Ui) {
-        page_title(
-            ui,
-            "Target curve",
-            "Interpolated in log-frequency. Targets, RTA bins and GEQ bands stay separate.",
-        );
+    pub(crate) fn target_editor_window(&mut self, ctx: &egui::Context) {
+        if !self.target_editor_open {
+            return;
+        }
+        let mut open = true;
+        egui::Window::new("Target curve")
+            .open(&mut open)
+            .default_width(820.0)
+            .default_height(700.0)
+            .min_width(620.0)
+            .resizable(true)
+            .collapsible(false)
+            .show(ctx, |ui| {
+                ui.label(
+                    RichText::new(
+                        "Drag points or edit the table. Targets are stored separately from \
+                         microphone calibration.",
+                    )
+                    .size(10.5)
+                    .color(MUTED),
+                );
+                ui.add_space(6.0);
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        self.ui_target(ui);
+                    });
+            });
+        if !open {
+            self.target_editor_open = false;
+        }
+    }
+
+    fn ui_target(&mut self, ui: &mut egui::Ui) {
         self.curve_draft
             .points
             .sort_by(|a, b| a.frequency_hz.total_cmp(&b.frequency_hz));
@@ -36,7 +64,7 @@ impl AutoEqApp {
                 self.selected_curve_id = None;
                 self.save_curve_draft();
             }
-            if ui.button("Flat target").clicked() {
+            if ui.button("Flat response").clicked() {
                 self.curve_draft = TargetCurve::flat();
                 self.curve_name = "Flat".into();
                 self.selected_curve_id = None;

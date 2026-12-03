@@ -1,5 +1,59 @@
 # WING integration
 
+## Signal path
+
+The intended rig uses the WING at both ends:
+
+```text
+measurement mic → WING input → WING RTA (TCP 2222) → app
+WING pink-noise oscillator ───────────────────────→ PA / room
+app → WING 31-band GEQ, preamp gain, channel pans, main balance
+```
+
+The app reads the console's native RTA over the network, starts and mutes the
+WING oscillator for each measurement, analyzes the spectrum and writes the GEQ.
+It does not generate audio and never changes console routing. USB audio capture
+remains as a fallback source.
+
+## Network RTA
+
+libwing exposes the RTA through `Meter::Rta`; the app requests it together with
+the selected input channel's meter group and reads the subscription in a
+dedicated thread. The WING sends 120 one-twelfth-octave bands starting at 20 Hz,
+followed by one channel-meter group:
+
+```text
+RTA band word  -> value / 128  dB
+input meter L/R at words 122/123 -> value / 256  dB
+```
+
+The app converts the 120 bands into the same `SpectrumFrame` the USB analyzer
+produces, so quality checks, averaging and the optimizer are shared. The wireless
+path opens no CoreAudio device and needs no macOS microphone permission.
+
+During a measurement the app points the console RTA at the mic input and verifies
+the readback:
+
+```text
+/cfg/rta/rtasrc   -> IN / channel tap
+/cfg/rta/rtatap   -> input tap
+/cfg/rta/rtadet   -> AVG
+/cfg/rta/rtaauto  -> off
+/cfg/rta/rtadecay -> SLOW
+```
+
+The previous values are snapshotted first and restored on Stop, success, failure
+and automatic-tune teardown. If the console changes the source mid-measurement,
+the readback check fails and the app refuses to trust the stream.
+
+Mic preamp gain is read and written at `/ch/{n}/in/set/$g` (−3…45.5 dB, 0.5 dB
+steps). Automatic setup targets −26…−8 dB on the selected input meter, raising
+the oscillator level only when the preamp reaches an endpoint. Channel pans use
+`/ch/{n}/pan` (−100…100) and Main 1 balance uses `/main/1/in/set/bal` (−9…9).
+Balance measurement pans every oscillator-fed channel hard left, then hard right,
+averages the mic level, restores the original pans, and offers a confirmed main
+balance write.
+
 ## Library
 
 The app uses **libwing 1.0.6** from crates.io as its only WING protocol
@@ -127,7 +181,7 @@ While connected, the UI sends a lightweight liveness read every five seconds.
 If it fails, the worker attempts to mute both oscillators, disables writes,
 disconnects, and reports the loss. The UI clears console state and discards any
 active measurement. There is no automatic reconnect yet; the user reconnects from
-the Connection page.
+the Setup page.
 
 ## Hardware-unverified behavior
 
@@ -139,4 +193,9 @@ No physical WING was available. The following require real-console confirmation:
 - exact GEQ filter behavior;
 - insert path behavior on every strip type;
 - read-back timing and tolerance;
-- behavior during console reboot/network loss.
+- behavior during console reboot/network loss;
+- native RTA word scaling, 120-band frequency mapping and channel-meter indexing;
+- RTA source/tap/detector write and restore, including console-side overrides;
+- preamp-gain write limits and the −26…−8 dB target window;
+- channel-pan write/restore and Main 1 balance sign;
+- automatic-tune pass timing and the completion notification.

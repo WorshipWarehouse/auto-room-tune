@@ -5,10 +5,14 @@ use std::sync::mpsc::{channel, Receiver, Sender, TryRecvError};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use audio_engine::{AudioEngine, BinCorrection, EngineConfig, EngineStatus, SpectrumFrame};
+use audio_engine::{
+    input_devices, AudioEngine, BinCorrection, EngineConfig, EngineStatus, InputDeviceInfo,
+    SpectrumFrame,
+};
 
 pub enum AudioCommand {
     Start(EngineConfig),
+    Diagnose(EngineConfig),
     Stop,
     SetDisplay {
         averaging_tau_s: f64,
@@ -26,7 +30,38 @@ pub struct AudioFrameEvent {
 pub enum AudioEvent {
     Status(EngineStatus),
     Frame(AudioFrameEvent),
+    Diagnostic(Box<AudioDiagnostic>),
     Error(String),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CapturePermission {
+    Granted,
+    Denied,
+    Unknown,
+}
+
+impl CapturePermission {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Granted => "Capture test passed",
+            Self::Denied => "Permission denied or unavailable",
+            Self::Unknown => "Capture test inconclusive",
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct AudioDiagnostic {
+    pub permission: CapturePermission,
+    pub device_name: String,
+    pub frames: usize,
+    pub devices: Vec<InputDeviceInfo>,
+    pub errors: Vec<String>,
+    pub status: EngineStatus,
+    /// The result describes an already-running capture rather than the short
+    /// isolated probe used when capture is stopped.
+    pub active_stream: bool,
 }
 
 pub struct AudioService {
@@ -69,6 +104,33 @@ fn run(commands: Receiver<AudioCommand>, events: Sender<AudioEvent>) {
                         let _ = events.send(AudioEvent::Error(e.to_string()));
                     }
                 },
+                Ok(AudioCommand::Diagnose(config)) => {
+                    let current = engine.status();
+                    if current.running {
+                        let _ = events.send(AudioEvent::Diagnostic(Box::new(AudioDiagnostic {
+                            permission: if current.error.is_some() {
+                                CapturePermission::Unknown
+                            } else {
+                                CapturePermission::Granted
+                            },
+                            device_name: current.device_name.clone(),
+                            frames: 0,
+                            devices: input_devices().unwrap_or_default(),
+                            errors: current.error.iter().cloned().collect(),
+                            status: current,
+                            active_stream: true,
+                        })));
+                    } else {
+                        // Probe in a separate stream so a diagnostic cannot
+                        // disturb an already running capture or block the
+                        // worker's normal command loop while macOS prompts.
+                        let events = events.clone();
+                        thread::spawn(move || {
+                            let diagnostic = probe_capture(config);
+                            let _ = events.send(AudioEvent::Diagnostic(Box::new(diagnostic)));
+                        });
+                    }
+                }
                 Ok(AudioCommand::Stop) => {
                     engine.stop();
                     let _ = events.send(AudioEvent::Status(engine.status()));
@@ -133,4 +195,120 @@ fn run(commands: Receiver<AudioCommand>, events: Sender<AudioEvent>) {
         thread::sleep(Duration::from_millis(15));
     }
     engine.stop();
+}
+
+pub(crate) fn probe_capture(config: EngineConfig) -> AudioDiagnostic {
+    let mut errors = Vec::new();
+    let devices = match input_devices() {
+        Ok(devices) => devices,
+        Err(error) => {
+            errors.push(format!("Could not enumerate input devices: {error}"));
+            Vec::new()
+        }
+    };
+
+    let requested_device = config.device_id.clone();
+    let fallback_name = requested_device
+        .as_deref()
+        .and_then(|id| {
+            devices
+                .iter()
+                .find(|device| device.id == id)
+                .map(|device| device.name.clone())
+        })
+        .or_else(|| {
+            devices
+                .iter()
+                .find(|device| device.is_default)
+                .map(|device| device.name.clone())
+        })
+        .unwrap_or_else(|| {
+            requested_device
+                .clone()
+                .unwrap_or_else(|| "system default input".into())
+        });
+    let mut engine = AudioEngine::new();
+    let permission;
+    let mut frames = 0;
+    let mut status = EngineStatus::default();
+
+    match engine.start(config) {
+        Ok(()) => {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while Instant::now() < deadline {
+                if engine.snapshot().is_some() {
+                    frames += 1;
+                    if frames >= 2 {
+                        break;
+                    }
+                }
+                thread::sleep(Duration::from_millis(25));
+            }
+            status = engine.status();
+            if frames > 0 {
+                permission = CapturePermission::Granted;
+            } else {
+                permission = CapturePermission::Unknown;
+                errors.push(
+                    "The input stream opened but no audio frames arrived within two seconds. \
+                     Check the selected channel, device mute and microphone permission."
+                        .into(),
+                );
+            }
+            engine.stop();
+        }
+        Err(error) => {
+            let message = error.to_string();
+            permission = classify_capture_error(&message);
+            errors.push(message);
+        }
+    }
+
+    let device_name = if status.device_name.trim().is_empty() {
+        fallback_name
+    } else {
+        status.device_name.clone()
+    };
+    AudioDiagnostic {
+        permission,
+        device_name,
+        frames,
+        devices,
+        errors,
+        status,
+        active_stream: false,
+    }
+}
+
+fn classify_capture_error(message: &str) -> CapturePermission {
+    let lower = message.to_ascii_lowercase();
+    if ["permission", "not authorized", "denied", "access is denied"]
+        .iter()
+        .any(|needle| lower.contains(needle))
+    {
+        CapturePermission::Denied
+    } else {
+        CapturePermission::Unknown
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn classifies_permission_errors_without_mislabeling_device_errors() {
+        assert_eq!(
+            classify_capture_error("microphone permission was denied"),
+            CapturePermission::Denied
+        );
+        assert_eq!(
+            classify_capture_error("The device is not authorized"),
+            CapturePermission::Denied
+        );
+        assert_eq!(
+            classify_capture_error("input device not found: USB mic"),
+            CapturePermission::Unknown
+        );
+    }
 }

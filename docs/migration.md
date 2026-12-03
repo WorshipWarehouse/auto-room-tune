@@ -56,8 +56,9 @@ deltas are below `1e-6 dB` for all bands, high-resolution points and weightings.
   boost/cut/per-pass/adjacent limits.
 - **Persistence:** atomic JSON files under Application Support instead of RTA
   settings/CSV history.
-- **UI:** six focused workspaces (Connection, Setup, RTA, Target Curve, AutoEQ,
-  Results) in egui, with the RTA and response plots given the main space.
+- **UI:** a guided five-section flow (Start, Setup, Measure, Tune, History) in
+  egui, with the target editor as an optional dialog and the RTA and response
+  plots given the main space.
 
 ## Deliberately not migrated yet
 

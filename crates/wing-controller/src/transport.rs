@@ -11,7 +11,7 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -19,6 +19,18 @@ use libwing::{NodeType as LwNodeType, WingConsole, WingNodeData, WingNodeDef, Wi
 use serde::{Deserialize, Serialize};
 
 use crate::WingError;
+
+/// One WING RTA snapshot read over the native metering stream. The console
+/// sends 120 one-twelfth-octave bands; values are signed 16-bit words scaled by
+/// 128, not the /256 used by ordinary level meters.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RtaFrame {
+    pub bands_db: Vec<f64>,
+    /// Selected input channel's pre-fader level in dB, when the meter group
+    /// was requested alongside the spectrum.
+    pub input_db: f64,
+    pub seq: u64,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum NodeKind {
@@ -143,6 +155,11 @@ pub trait WingTransport {
     fn write_float(&mut self, id: i32, value: f64) -> Result<(), WingError>;
     fn write_string(&mut self, id: i32, value: &str) -> Result<(), WingError>;
     fn write_int(&mut self, id: i32, value: i32) -> Result<(), WingError>;
+    /// Restart the RTA meter subscription for a WING input channel (1-based).
+    fn set_rta_channel(&mut self, channel: u8) -> Result<(), WingError>;
+    /// Latest RTA snapshot, if the console has sent one since the subscription
+    /// started. This never blocks on the console.
+    fn read_rta(&mut self) -> Result<RtaFrame, WingError>;
 }
 
 enum ReaderEvent {
@@ -234,19 +251,122 @@ impl Drop for LiveSession {
     }
 }
 
+struct RtaSubscription {
+    latest: Arc<Mutex<Option<RtaFrame>>>,
+    error: Arc<Mutex<Option<String>>>,
+    stop: Arc<AtomicBool>,
+    _reader: Option<JoinHandle<()>>,
+}
+
+/// Decode one RTA subscription frame. The console sends 120 RTA words followed
+/// by one ordinary channel-meter group; RTA words are scaled by 128, channel
+/// levels by 256. A short frame is ignored rather than partially decoded.
+fn decode_rta_frame(values: &[i16], seq: u64) -> Option<RtaFrame> {
+    if values.len() < 128 {
+        return None;
+    }
+    let bands_db = values[..120]
+        .iter()
+        .map(|v| *v as f64 / 128.0)
+        .collect::<Vec<_>>();
+    // The channel-meter group follows the RTA group. libwing's channel layout
+    // (as used by wingmeters) puts input L/R at offsets 2 and 3 within the
+    // eight-word group, so the first 120 RTA words are followed by two
+    // padding/other words and then the two input levels.
+    let input_db = (values[122] as f64 / 256.0).max(values[123] as f64 / 256.0);
+    Some(RtaFrame {
+        bands_db,
+        input_db,
+        seq,
+    })
+}
+
+impl RtaSubscription {
+    fn start(console: WingConsole, channel: u8) -> Self {
+        let latest = Arc::new(Mutex::new(None));
+        let error = Arc::new(Mutex::new(None));
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut console = console;
+        let latest_thread = latest.clone();
+        let error_thread = error.clone();
+        let stop_thread = stop.clone();
+        let index = channel.saturating_sub(1).min(47);
+        let reader = std::thread::Builder::new()
+            .name("wing-rta".into())
+            .spawn(move || {
+                if let Err(e) =
+                    console.request_meter(&[libwing::Meter::Rta, libwing::Meter::Channel(index)])
+                {
+                    *error_thread.lock().unwrap() = Some(e.to_string());
+                    return;
+                }
+                let mut seq = 0u64;
+                while !stop_thread.load(Ordering::Relaxed) {
+                    match console.read_meters() {
+                        Ok((_id, values)) => {
+                            let Some(frame) = decode_rta_frame(&values, seq + 1) else {
+                                continue;
+                            };
+                            seq += 1;
+                            *latest_thread.lock().unwrap() = Some(frame);
+                        }
+                        Err(e) => {
+                            *error_thread.lock().unwrap() = Some(e.to_string());
+                            break;
+                        }
+                    }
+                }
+            })
+            .ok();
+        Self {
+            latest,
+            error,
+            stop,
+            _reader: reader,
+        }
+    }
+
+    fn latest(&self) -> Result<RtaFrame, WingError> {
+        if let Some(message) = self.error.lock().unwrap().clone() {
+            return Err(WingError::Transport(format!("RTA stream: {message}")));
+        }
+        self.latest
+            .lock()
+            .unwrap()
+            .clone()
+            .ok_or(WingError::Timeout)
+    }
+}
+
+impl Drop for RtaSubscription {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
+}
+
 pub struct LibwingTransport {
     session: Option<LiveSession>,
+    rta: Option<RtaSubscription>,
+    rta_channel: u8,
 }
 
 impl Default for LibwingTransport {
     fn default() -> Self {
-        Self { session: None }
+        Self {
+            session: None,
+            rta: None,
+            rta_channel: 1,
+        }
     }
 }
 
 impl LibwingTransport {
     pub fn new() -> Self {
-        Self::default()
+        Self {
+            session: None,
+            rta: None,
+            rta_channel: 1,
+        }
     }
 
     fn session(&mut self) -> Result<&mut LiveSession, WingError> {
@@ -284,11 +404,13 @@ impl WingTransport for LibwingTransport {
         let console = WingConsole::connect(Some(host)).map_err(|e| {
             WingError::Transport(format!("could not open a session with {host}: {e}"))
         })?;
+        self.rta = Some(RtaSubscription::start(console.clone(), self.rta_channel));
         self.session = Some(LiveSession::start(console));
         Ok(())
     }
 
     fn disconnect(&mut self) {
+        self.rta = None;
         self.session.take();
     }
 
@@ -401,5 +523,47 @@ impl WingTransport for LibwingTransport {
             .console
             .set_int(id, value)
             .map_err(|e| WingError::Transport(e.to_string()))
+    }
+
+    fn set_rta_channel(&mut self, channel: u8) -> Result<(), WingError> {
+        let console = self.session()?.console.clone();
+        if self.rta_channel == channel {
+            return Ok(());
+        }
+        self.rta_channel = channel;
+        self.rta = Some(RtaSubscription::start(console, channel));
+        Ok(())
+    }
+
+    fn read_rta(&mut self) -> Result<RtaFrame, WingError> {
+        self.rta.as_ref().ok_or(WingError::NotConnected)?.latest()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decodes_rta_words_and_channel_level() {
+        let mut values = vec![0i16; 128];
+        for (i, value) in values.iter_mut().take(120).enumerate() {
+            *value = -7680 + i as i16; // -60 dB plus one raw step per band
+        }
+        values[120] = i16::MAX; // unrelated channel words must not become input level
+        values[121] = i16::MAX;
+        values[122] = -4096; // -16 dB at /256
+        values[123] = -8192; // -32 dB
+        let frame = decode_rta_frame(&values, 9).expect("full frame decodes");
+        assert_eq!(frame.seq, 9);
+        assert_eq!(frame.bands_db.len(), 120);
+        assert!((frame.bands_db[0] + 60.0).abs() < 1e-9);
+        assert!((frame.input_db + 16.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn ignores_short_rta_frames() {
+        assert!(decode_rta_frame(&vec![0; 120], 1).is_none());
+        assert!(decode_rta_frame(&vec![0; 127], 1).is_none());
     }
 }
