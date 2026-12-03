@@ -7,11 +7,11 @@ cd wing-autoeq
 cargo test --workspace
 ```
 
-Current result: **99 passed, 0 failed**.
+Current result: **101 passed, 0 failed**.
 
 | Area | Tests | What is covered |
 |---|---:|---|
-| `app` | 14 | measurement routing binding; apply-versus-restore completion semantics; WING USB device detection; permission-state mapping; capture-error classification; WING RTA-to-spectrum conversion |
+| `app` | 16 | measurement routing binding; apply-versus-restore completion semantics; WING USB device detection; permission-state mapping; capture-error classification; WING RTA-to-spectrum conversion; automatic-tune phase transitions and pass bounds |
 | `audio-engine` unit | 5 | weighting, IEC bands, FFT analyser, calibration |
 | `audio-engine` parity | 3 | 31 bands, 240 hires points, A/B/C/Z vs C++ |
 | `geq` | 10 | centres, quantisation, flatness, cascade, influence matrix, TRU |

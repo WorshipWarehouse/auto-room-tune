@@ -66,6 +66,23 @@ pub(crate) fn accent_button(text: &str) -> egui::Button<'static> {
         .stroke(Stroke::new(1.0, ACCENT.gamma_multiply(0.6)))
 }
 
+/// Primary action that visibly loses its accent fill when disabled. Calling
+/// `add_enabled(false, accent_button(..))` leaves the accent fill in place and
+/// makes an unavailable action look clickable.
+pub(crate) fn action_button(ui: &mut egui::Ui, enabled: bool, text: &str) -> egui::Response {
+    let (fill, color) = if enabled {
+        (ACCENT_DARK, Color32::WHITE)
+    } else {
+        (PANEL_ALT, MUTED)
+    };
+    ui.add_enabled(
+        enabled,
+        egui::Button::new(RichText::new(text).strong().color(color))
+            .fill(fill)
+            .stroke(Stroke::new(1.0, BORDER)),
+    )
+}
+
 pub(crate) fn status_chip(ui: &mut egui::Ui, ok: bool, text: String) {
     // Allocate the full chip explicitly. Nested layouts inside a right-to-left
     // row can report a zero width, which makes consecutive chips overlap.

@@ -2,7 +2,9 @@
 //! never freeze the UI. Every mutating command is explicit; the controller's
 //! write gate is enabled only after the user confirms an action.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -52,6 +54,7 @@ pub enum WingCommand {
     ReadOscillatorRouting,
     SetRtaChannel(u8),
     ReadRta,
+    ReadRtaConfig,
     RestoreRta(RtaConfig),
     ReadInputGain(u8),
     SetInputGain {
@@ -59,6 +62,7 @@ pub enum WingCommand {
         gain_db: f64,
     },
     PrepareAuto {
+        run_id: u64,
         rta_channel: u8,
         oscillator: OscillatorConfig,
     },
@@ -133,9 +137,14 @@ pub enum WingEvent {
     Oscillator(Result<OscillatorState, String>),
     OscillatorRouting(Result<Vec<u8>, String>),
     RtaFrame(RtaFrame),
+    RtaError(String),
+    RtaConfig(Result<RtaConfig, String>),
     RtaRestored(Result<(), String>),
     InputGain(Result<f64, String>),
-    AutoPrepared(Result<(RtaConfig, f64), String>),
+    AutoPrepared {
+        run_id: u64,
+        result: Result<(RtaConfig, f64), String>,
+    },
     BalanceMeasured(Result<BalanceResult, String>),
     MainBalance(Result<f64, String>),
     MeasurementPrepared {
@@ -156,21 +165,35 @@ pub enum WingEvent {
 pub struct WingService {
     pub tx: Sender<WingCommand>,
     pub rx: Receiver<WingEvent>,
+    cancel: Arc<AtomicBool>,
 }
 
 impl WingService {
     pub fn spawn() -> Self {
         let (tx, commands) = channel();
         let (events, rx) = channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_worker = cancel.clone();
         thread::Builder::new()
             .name("wing-autoeq-wing".into())
-            .spawn(move || run(commands, events))
+            .spawn(move || run(commands, events, cancel_worker))
             .expect("could not start the WING worker thread");
-        Self { tx, rx }
+        Self { tx, rx, cancel }
     }
 
     pub fn send(&self, command: WingCommand) {
         let _ = self.tx.send(command);
+    }
+
+    /// Ask a blocking balance sweep to stop and restore the channel pans. The
+    /// worker checks this between level samples, so shutdown does not have to
+    /// wait for a full sweep before it can mute and exit.
+    pub fn cancel_blocking(&self) {
+        self.cancel.store(true, Ordering::Relaxed);
+    }
+
+    pub fn reset_blocking(&self) {
+        self.cancel.store(false, Ordering::Relaxed);
     }
 }
 
@@ -211,8 +234,10 @@ fn err(e: WingError) -> String {
     e.to_string()
 }
 
-fn run(commands: Receiver<WingCommand>, events: Sender<WingEvent>) {
+fn run(commands: Receiver<WingCommand>, events: Sender<WingEvent>, cancel: Arc<AtomicBool>) {
     let mut controller = WingController::new(LibwingTransport::new());
+    let mut rta_error_reported = false;
+    let mut prepared_rta_previous: Option<RtaConfig> = None;
 
     loop {
         let command = commands.recv_timeout(Duration::from_millis(500));
@@ -227,6 +252,13 @@ fn run(commands: Receiver<WingCommand>, events: Sender<WingEvent>) {
                 // oscillator is audible after a partial start or reconnect.
                 let _ = controller.stop_oscillator(1);
                 let _ = controller.stop_oscillator(2);
+                if let Some(config) = prepared_rta_previous.take() {
+                    // A close while PrepareAuto was still in flight has no
+                    // snapshot in the UI yet; the worker owns the last known
+                    // previous RTA configuration and restores it here.
+                    controller.set_writes_enabled(true);
+                    let _ = controller.restore_rta_config(&config);
+                }
                 controller.set_writes_enabled(false);
                 controller.disconnect();
                 let _ = events.send(WingEvent::ShutdownComplete);
@@ -308,13 +340,27 @@ fn run(commands: Receiver<WingCommand>, events: Sender<WingEvent>) {
                     let _ = events.send(WingEvent::Error(err(e)));
                 }
             }
-            WingCommand::ReadRta => {
-                if let Ok(frame) = controller.read_rta() {
+            WingCommand::ReadRta => match controller.read_rta() {
+                Ok(frame) => {
+                    rta_error_reported = false;
                     let _ = events.send(WingEvent::RtaFrame(frame));
                 }
+                Err(WingError::Timeout) => {}
+                Err(error) if !rta_error_reported => {
+                    rta_error_reported = true;
+                    let _ = events.send(WingEvent::RtaError(error.to_string()));
+                }
+                Err(_) => {}
+            },
+            WingCommand::ReadRtaConfig => {
+                let result = controller.read_rta_config().map_err(err);
+                let _ = events.send(WingEvent::RtaConfig(result));
             }
             WingCommand::RestoreRta(config) => {
                 let result = controller.restore_rta_config(&config).map_err(err);
+                if result.is_ok() {
+                    prepared_rta_previous = None;
+                }
                 let _ = events.send(WingEvent::RtaRestored(result));
             }
             WingCommand::ReadInputGain(channel) => {
@@ -326,6 +372,7 @@ fn run(commands: Receiver<WingCommand>, events: Sender<WingEvent>) {
                 let _ = events.send(WingEvent::InputGain(result));
             }
             WingCommand::PrepareAuto {
+                run_id,
                 rta_channel,
                 oscillator,
             } => {
@@ -354,14 +401,17 @@ fn run(commands: Receiver<WingCommand>, events: Sender<WingEvent>) {
                         let _ = controller.restore_rta_config(&config);
                     }
                 }
-                let _ = events.send(WingEvent::AutoPrepared(result));
+                if let Ok((previous, _)) = &result {
+                    prepared_rta_previous = Some(previous.clone());
+                }
+                let _ = events.send(WingEvent::AutoPrepared { run_id, result });
             }
             WingCommand::RunBalance {
                 channels,
                 oscillator,
                 seconds,
             } => {
-                let result = run_balance(&mut controller, &channels, &oscillator, seconds);
+                let result = run_balance(&mut controller, &channels, &oscillator, seconds, &cancel);
                 let _ = events.send(WingEvent::BalanceMeasured(result));
             }
             WingCommand::SetMainBalance(balance) => {
@@ -541,6 +591,7 @@ fn run_balance(
     channels: &[u8],
     oscillator: &OscillatorConfig,
     seconds: f64,
+    cancel: &AtomicBool,
 ) -> Result<BalanceResult, String> {
     if !controller.writes_enabled() {
         return Err("writes were not enabled for the balance check".into());
@@ -563,6 +614,9 @@ fn run_balance(
     let seconds = seconds.clamp(1.0, 4.0);
 
     let result = (|| -> Result<BalanceResult, String> {
+        if cancel.load(Ordering::Relaxed) {
+            return Err("the balance check was cancelled".into());
+        }
         controller
             .configure_oscillator(
                 oscillator.index,
@@ -575,13 +629,16 @@ fn run_balance(
 
         let mut levels = Vec::new();
         for pan in [-100.0, 100.0] {
+            if cancel.load(Ordering::Relaxed) {
+                return Err("the balance check was cancelled".into());
+            }
             for channel in channels {
                 controller.set_channel_pan(*channel, pan).map_err(err)?;
             }
             // Let the new pan and the WING meter detector settle before
             // averaging. The RTA subscription itself is already running.
             std::thread::sleep(Duration::from_millis(800));
-            levels.push(average_wing_input(controller, seconds)?);
+            levels.push(average_wing_input(controller, seconds, cancel)?);
         }
         let main_balance_db = controller.read_main_balance().map_err(err)?;
         Ok(BalanceResult {
@@ -619,12 +676,16 @@ fn run_balance(
 fn average_wing_input(
     controller: &mut WingController<LibwingTransport>,
     seconds: f64,
+    cancel: &AtomicBool,
 ) -> Result<f64, String> {
     let deadline = Instant::now() + Duration::from_secs_f64(seconds);
     let mut last_seq = 0u64;
     let mut power = 0.0;
     let mut count = 0usize;
     while Instant::now() < deadline {
+        if cancel.load(Ordering::Relaxed) {
+            return Err("the balance check was cancelled".into());
+        }
         match controller.read_rta() {
             Ok(frame) if frame.seq != last_seq && frame.input_db.is_finite() => {
                 last_seq = frame.seq;

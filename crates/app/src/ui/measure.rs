@@ -54,14 +54,14 @@ impl AutoEqApp {
                     );
                 });
             } else {
-                let ready = self.can_measure();
+                let ready = self.manual_measure_ready();
                 let label = if self.measurement.is_some() {
                     "Measure again"
                 } else {
                     "Start measurement"
                 };
                 ui.horizontal(|ui| {
-                    if ui.add_enabled(ready, accent_button(label)).clicked() {
+                    if action_button(ui, ready, label).clicked() {
                         self.confirm = Some(Confirm::StartMeasurement);
                     }
                     if let Some(measurement) = &self.measurement {
@@ -204,9 +204,10 @@ impl AutoEqApp {
             let can_check = self.identity.is_some()
                 && !self.routed_channels.is_empty()
                 && self.rta_frame.is_some()
-                && !self.balance_running;
-            if ui
-                .add_enabled(can_check, accent_button("Check left/right"))
+                && !self.balance_running
+                && !self.auto_active()
+                && !self.awaiting_apply;
+            if action_button(ui, can_check, "Check left/right")
                 .on_disabled_hover_text(if self.routed_channels.is_empty() {
                     "Check the WING oscillator routing in Setup first"
                 } else {
@@ -276,11 +277,15 @@ impl AutoEqApp {
                         "WING RTA · one-twelfth octave (dB)",
                     );
                 } else {
-                    empty_graph(
-                        ui,
-                        "Waiting for the WING RTA",
-                        "Connect the console; the network stream starts automatically.",
-                    );
+                    if let Some(error) = &self.rta_error {
+                        empty_graph(ui, "WING RTA stream error", error);
+                    } else {
+                        empty_graph(
+                            ui,
+                            "Waiting for the WING RTA",
+                            "Connect the console; the network stream starts automatically.",
+                        );
+                    }
                 }
                 ui.add_space(8.0);
                 ui.horizontal_wrapped(|ui| {
@@ -477,10 +482,7 @@ impl AutoEqApp {
                     );
                 }
                 ui.add_space(4.0);
-                if ui
-                    .add_enabled(self.measurement_usable, accent_button("Review correction"))
-                    .clicked()
-                {
+                if action_button(ui, self.measurement_usable, "Review correction").clicked() {
                     self.tab = Tab::Tune;
                 }
             });

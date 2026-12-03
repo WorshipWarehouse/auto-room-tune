@@ -163,7 +163,9 @@ struct AutoEqApp {
     osc_started: bool,
     rta_frame: Option<RtaFrame>,
     rta_last_seen: Option<Instant>,
+    rta_error: Option<String>,
     last_rta_poll: Instant,
+    last_rta_config_check: Instant,
     rta_config_before: Option<RtaConfig>,
     input_gain: Option<f64>,
 
@@ -196,6 +198,7 @@ struct AutoEqApp {
 
     confirm: Option<Confirm>,
     auto_run: Option<auto_tune::AutoRun>,
+    next_auto_id: u64,
     balance_result: Option<BalanceResult>,
     balance_running: bool,
 }
@@ -371,7 +374,9 @@ impl AutoEqApp {
             osc_started: false,
             rta_frame: None,
             rta_last_seen: None,
+            rta_error: None,
             last_rta_poll: Instant::now(),
+            last_rta_config_check: Instant::now(),
             rta_config_before: None,
             input_gain: None,
             measure_state: MeasureState::Idle,
@@ -400,6 +405,7 @@ impl AutoEqApp {
             results: Vec::new(),
             confirm: None,
             auto_run: None,
+            next_auto_id: 1,
             balance_result: None,
             balance_running: false,
         };
@@ -913,9 +919,17 @@ impl AutoEqApp {
                 self.wing
                     .send(WingCommand::SetRtaChannel(self.settings.mic_channel));
                 self.wing.send(WingCommand::ReadOscillatorRouting);
+                if let Some(config) = self.rta_config_before.take() {
+                    // A measurement was interrupted by a connection loss. Put
+                    // the console RTA back before doing anything else.
+                    self.ensure_writes();
+                    self.wing.send(WingCommand::RestoreRta(config));
+                    self.wing.send(WingCommand::EnableWrites(false));
+                }
             }
             WingEvent::Disconnected => {
                 let measuring = self.measure_state.active();
+                let was_auto = self.auto_active();
                 self.identity = None;
                 self.inventory.clear();
                 self.geq_slots.clear();
@@ -925,9 +939,13 @@ impl AutoEqApp {
                 self.osc_started = false;
                 self.rta_frame = None;
                 self.rta_last_seen = None;
-                self.rta_config_before = None;
+                self.rta_error = None;
                 self.awaiting_apply = false;
-                if measuring {
+                if was_auto {
+                    self.auto_fail(
+                        "The WING disconnected during the automatic tune. The run stopped.".into(),
+                    );
+                } else if measuring {
                     self.error(
                         "WING connection lost. The measurement was discarded and the oscillator \
                          stop was requested.",
@@ -1030,8 +1048,34 @@ impl AutoEqApp {
             },
             WingEvent::RtaFrame(frame) => {
                 self.rta_last_seen = Some(Instant::now());
+                self.rta_error = None;
                 self.rta_frame = Some(frame.clone());
                 self.on_rta_frame(frame);
+            }
+            WingEvent::RtaError(error) => {
+                self.rta_error = Some(error.clone());
+                if self.measure_state.active() {
+                    self.abort_measurement(format!("The WING RTA stream failed: {error}"));
+                } else {
+                    self.error(format!("The WING RTA stream failed: {error}"));
+                }
+            }
+            WingEvent::RtaConfig(result) => {
+                if let Ok(config) = result {
+                    if self.measure_state.active() && self.rta_config_before.is_some() {
+                        let expected_source = self.settings.mic_channel as i32;
+                        if config.source != expected_source
+                            || !config.tap.eq_ignore_ascii_case("IN")
+                            || !config.detector.eq_ignore_ascii_case("AVG")
+                        {
+                            self.abort_measurement(
+                                "The WING RTA source changed during the measurement. The \
+                                 measurement was discarded rather than trusting a different source."
+                                    .into(),
+                            );
+                        }
+                    }
+                }
             }
             WingEvent::RtaRestored(result) => match result {
                 Ok(()) => {}
@@ -1044,7 +1088,7 @@ impl AutoEqApp {
                 Ok(gain) => self.input_gain = Some(gain),
                 Err(e) => self.error(format!("Could not read the WING input gain: {e}")),
             },
-            WingEvent::AutoPrepared(result) => self.auto_prepared(result),
+            WingEvent::AutoPrepared { run_id, result } => self.auto_prepared(run_id, result),
             WingEvent::BalanceMeasured(result) => {
                 self.balance_running = false;
                 self.wing.send(WingCommand::EnableWrites(false));
@@ -1093,7 +1137,12 @@ impl AutoEqApp {
                 if !matches!(self.measure_state, MeasureState::Starting) {
                     self.wing
                         .send(WingCommand::StopOscillator(oscillator.index));
-                    if let Some(config) = rta_previous {
+                    let restore = self
+                        .auto_run
+                        .as_ref()
+                        .and_then(|run| run.rta_original.clone())
+                        .or(rta_previous);
+                    if let Some(config) = restore {
                         self.ensure_writes();
                         self.wing.send(WingCommand::RestoreRta(config));
                     }
@@ -1332,6 +1381,10 @@ impl AutoEqApp {
             self.error("Connect the WING before checking speaker balance.");
             return;
         }
+        if self.auto_active() || self.measure_state.active() || self.awaiting_apply {
+            self.error("Finish or stop the current measurement before checking balance.");
+            return;
+        }
         if self.routed_channels.is_empty() {
             self.error(
                 "Check the oscillator routing in Setup first; the balance check needs to know \
@@ -1345,6 +1398,7 @@ impl AutoEqApp {
         }
         self.balance_result = None;
         self.balance_running = true;
+        self.wing.reset_blocking();
         self.ensure_writes();
         self.wing.send(WingCommand::RunBalance {
             channels: self.routed_channels.clone(),
@@ -1565,6 +1619,10 @@ impl AutoEqApp {
             && self.geq_slot.is_some()
             && self.destination.is_some()
             && !self.measure_state.active()
+    }
+
+    fn manual_measure_ready(&self) -> bool {
+        self.can_measure() && !self.auto_active() && !self.balance_running && !self.awaiting_apply
     }
 
     fn start_audio(&mut self) {
@@ -1797,6 +1855,15 @@ impl eframe::App for AutoEqApp {
             self.last_rta_poll = Instant::now();
             self.wing.send(WingCommand::ReadRta);
         }
+        if self.identity.is_some()
+            && self.wants_rta()
+            && self.measure_state.active()
+            && self.rta_config_before.is_some()
+            && self.last_rta_config_check.elapsed() >= Duration::from_secs(3)
+        {
+            self.last_rta_config_check = Instant::now();
+            self.wing.send(WingCommand::ReadRtaConfig);
+        }
 
         let ctx = ui.ctx().clone();
         if ctx.input(|i| i.modifiers.command && !i.modifiers.shift) {
@@ -1873,6 +1940,7 @@ impl Drop for AutoEqApp {
             let _ = storage.save_settings(&self.settings);
         }
         let index = self.settings.oscillator_index;
+        self.wing.cancel_blocking();
         let rta = self
             .auto_run
             .as_ref()
@@ -1891,7 +1959,10 @@ impl Drop for AutoEqApp {
         let _ = self.wing.tx.send(WingCommand::Shutdown);
         // Give the worker a moment to mute a running oscillator before the
         // process exits. The worker bounds its own console reads.
-        let deadline = Instant::now() + Duration::from_millis(1800);
+        // A cancelled balance sweep has to restore the channel pans before the
+        // worker can process shutdown. Allow a few seconds for those verified
+        // writes; the worker bounds each console read.
+        let deadline = Instant::now() + Duration::from_millis(3500);
         while Instant::now() < deadline {
             match self.wing.rx.recv_timeout(Duration::from_millis(100)) {
                 Ok(WingEvent::ShutdownComplete) => break,

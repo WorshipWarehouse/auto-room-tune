@@ -51,6 +51,7 @@ impl AutoPhase {
 }
 
 pub(crate) struct AutoRun {
+    pub(crate) id: u64,
     pub(crate) phase: AutoPhase,
     pub(crate) pass: u8,
     pub(crate) max_passes: u8,
@@ -68,8 +69,9 @@ pub(crate) struct AutoRun {
 }
 
 impl AutoRun {
-    fn new(max_passes: u8) -> Self {
+    fn new(id: u64, max_passes: u8) -> Self {
         Self {
+            id,
             phase: AutoPhase::Preparing,
             pass: 0,
             max_passes: max_passes.clamp(1, 5),
@@ -93,11 +95,20 @@ impl AutoEqApp {
         self.can_measure()
             && self.target.validate().is_ok()
             && self.rta_frame.is_some()
+            && !self.balance_running
+            && !self.awaiting_apply
             && !self
                 .auto_run
                 .as_ref()
                 .map(|r| r.phase.running())
                 .unwrap_or(false)
+    }
+
+    pub(crate) fn auto_active(&self) -> bool {
+        self.auto_run
+            .as_ref()
+            .map(|run| run.phase.running())
+            .unwrap_or(false)
     }
 
     pub(crate) fn begin_auto_tune(&mut self) {
@@ -108,19 +119,44 @@ impl AutoEqApp {
             );
             return;
         }
-        self.auto_run = Some(AutoRun::new(self.settings.auto_passes));
+        let run_id = self.next_auto_id;
+        self.next_auto_id = self.next_auto_id.wrapping_add(1).max(1);
+        self.auto_run = Some(AutoRun::new(run_id, self.settings.auto_passes));
         self.proposal = None;
         self.proposal_expected = None;
         self.measurement_usable = false;
         self.ensure_writes();
         self.wing.send(WingCommand::PrepareAuto {
+            run_id,
             rta_channel: self.settings.mic_channel,
             oscillator: self.oscillator_config(),
         });
         self.ok("Preparing the wireless automatic tune…");
     }
 
-    pub(crate) fn auto_prepared(&mut self, result: Result<(RtaConfig, f64), String>) {
+    pub(crate) fn auto_prepared(&mut self, run_id: u64, result: Result<(RtaConfig, f64), String>) {
+        let accepted = self
+            .auto_run
+            .as_ref()
+            .map(|run| run.id == run_id && run.phase == AutoPhase::Preparing)
+            .unwrap_or(false);
+        if !accepted {
+            // Stop may have arrived while the worker was still preparing. The
+            // worker has already repointed the RTA and started the oscillator,
+            // so undo that here instead of attaching it to a cancelled run.
+            if !self.auto_active() {
+                if let Ok((previous, _)) = result {
+                    let index = self.settings.oscillator_index;
+                    self.ensure_writes();
+                    self.wing.send(WingCommand::RestoreRta(previous));
+                    self.wing.send(WingCommand::StopOscillator(index));
+                    self.wing.send(WingCommand::EnableWrites(false));
+                    self.osc_started = false;
+                    self.rta_config_before = None;
+                }
+            }
+            return;
+        }
         match result {
             Ok((previous, gain)) => {
                 if let Some(run) = self.auto_run.as_mut() {
@@ -143,8 +179,9 @@ impl AutoEqApp {
 
     pub(crate) fn auto_measurement_finished(&mut self) {
         if let Some(run) = self.auto_run.as_mut() {
-            if run.phase == AutoPhase::Measure {
-                run.phase = AutoPhase::Analyze;
+            let next = phase_after_measurement(run.phase);
+            if next != run.phase {
+                run.phase = next;
                 run.next_at = Some(Instant::now());
             }
         }
@@ -180,6 +217,8 @@ impl AutoEqApp {
         run.phase = AutoPhase::Cancelled;
         run.summary = "Stopped by the user.".into();
         run.next_at = None;
+        self.measure_state = MeasureState::Idle;
+        self.osc_started = false;
         let reason = "Automatic tune stopped. The oscillator is muted and the WING RTA settings \
                       were restored."
             .to_string();
@@ -479,6 +518,8 @@ impl AutoEqApp {
         } else {
             return;
         }
+        self.measure_state = MeasureState::Idle;
+        self.osc_started = false;
         self.auto_stop_noise_restore();
         notify_completion("WING AutoEQ stopped", &reason);
         self.error(reason);
@@ -488,7 +529,7 @@ impl AutoEqApp {
         let (oscillator_before, rta_original) = self
             .auto_run
             .as_mut()
-            .map(|run| (run.oscillator_before.take(), run.rta_original.take()))
+            .map(|run| (run.oscillator_before.take(), run.rta_original.clone()))
             .unwrap_or((None, None));
         let index = self.settings.oscillator_index;
         self.wing.send(WingCommand::StopOscillator(index));
@@ -524,5 +565,37 @@ fn notify_completion(title: &str, body: &str) {
     #[cfg(not(target_os = "macos"))]
     {
         let _ = (title, body);
+    }
+}
+
+fn phase_after_measurement(phase: AutoPhase) -> AutoPhase {
+    if matches!(phase, AutoPhase::Measure | AutoPhase::Verify) {
+        AutoPhase::Analyze
+    } else {
+        phase
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn both_normal_and_verification_measurements_advance_to_analysis() {
+        assert_eq!(
+            phase_after_measurement(AutoPhase::Measure),
+            AutoPhase::Analyze
+        );
+        assert_eq!(
+            phase_after_measurement(AutoPhase::Verify),
+            AutoPhase::Analyze
+        );
+        assert_eq!(phase_after_measurement(AutoPhase::Gain), AutoPhase::Gain);
+    }
+
+    #[test]
+    fn auto_pass_count_is_bounded() {
+        assert_eq!(AutoRun::new(1, 0).max_passes, 1);
+        assert_eq!(AutoRun::new(1, 99).max_passes, 5);
     }
 }

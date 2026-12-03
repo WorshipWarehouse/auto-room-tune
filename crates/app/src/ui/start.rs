@@ -383,10 +383,7 @@ impl AutoEqApp {
                         if phase == AutoPhase::Done && ui.button("Review tune").clicked() {
                             self.tab = Tab::Tune;
                         }
-                        if ui
-                            .add_enabled(self.can_auto_tune(), accent_button("Run again"))
-                            .clicked()
-                        {
+                        if action_button(ui, self.can_auto_tune(), "Run again").clicked() {
                             self.confirm = Some(Confirm::AutoTune);
                         }
                     });
@@ -422,10 +419,7 @@ impl AutoEqApp {
                         );
                     });
                     ui.add_space(8.0);
-                    if ui
-                        .add_enabled(self.can_auto_tune(), accent_button("Start automatic tune"))
-                        .clicked()
-                    {
+                    if action_button(ui, self.can_auto_tune(), "Start automatic tune").clicked() {
                         self.confirm = Some(Confirm::AutoTune);
                     }
                     if !self.can_auto_tune() {

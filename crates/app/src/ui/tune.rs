@@ -211,11 +211,9 @@ impl AutoEqApp {
                     let ready = self.destination.is_some()
                         && self.geq_slot.is_some()
                         && proposal.bands_changed > 0
-                        && !self.awaiting_apply;
-                    if ui
-                        .add_enabled(ready, accent_button("Save snapshot + apply"))
-                        .clicked()
-                    {
+                        && !self.awaiting_apply
+                        && !self.auto_active();
+                    if action_button(ui, ready, "Save snapshot + apply").clicked() {
                         self.confirm = Some(Confirm::ApplyEq);
                     }
                     if let Some(receipt) = self.last_receipt.clone() {
@@ -243,12 +241,12 @@ impl AutoEqApp {
                 );
             } else {
                 ui.horizontal(|ui| {
-                    if ui
-                        .add_enabled(
-                            self.measurement_usable,
-                            accent_button("Generate correction"),
-                        )
-                        .clicked()
+                    if action_button(
+                        ui,
+                        self.measurement_usable && !self.auto_active(),
+                        "Generate correction",
+                    )
+                    .clicked()
                     {
                         self.generate_proposal();
                     }
