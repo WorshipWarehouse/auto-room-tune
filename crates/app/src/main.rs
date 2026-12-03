@@ -167,6 +167,7 @@ struct AutoEqApp {
     last_rta_poll: Instant,
     last_rta_config_check: Instant,
     rta_config_before: Option<RtaConfig>,
+    late_prepare_restore: Option<RtaConfig>,
     input_gain: Option<f64>,
 
     measure_state: MeasureState,
@@ -378,6 +379,7 @@ impl AutoEqApp {
             last_rta_poll: Instant::now(),
             last_rta_config_check: Instant::now(),
             rta_config_before: None,
+            late_prepare_restore: None,
             input_gain: None,
             measure_state: MeasureState::Idle,
             measurement: None,
@@ -1137,11 +1139,7 @@ impl AutoEqApp {
                 if !matches!(self.measure_state, MeasureState::Starting) {
                     self.wing
                         .send(WingCommand::StopOscillator(oscillator.index));
-                    let restore = self
-                        .auto_run
-                        .as_ref()
-                        .and_then(|run| run.rta_original.clone())
-                        .or(rta_previous);
+                    let restore = self.late_prepare_restore.take().or(rta_previous);
                     if let Some(config) = restore {
                         self.ensure_writes();
                         self.wing.send(WingCommand::RestoreRta(config));
@@ -1156,6 +1154,7 @@ impl AutoEqApp {
                 self.osc_started = true;
                 self.oscillator = Some(oscillator);
                 self.rta_config_before = rta_previous;
+                self.late_prepare_restore = None;
                 self.measure_state = MeasureState::AwaitingSignal {
                     started: Instant::now(),
                     routed: self.routed_channels.clone(),
@@ -1266,6 +1265,9 @@ impl AutoEqApp {
     }
 
     fn begin_measurement(&mut self) {
+        if !self.auto_active() {
+            self.late_prepare_restore = None;
+        }
         // Re-check everything at the moment the confirmation is accepted. The
         // modal may have been open while audio or the console state changed,
         // and starting the oscillator without capture would leave it running.

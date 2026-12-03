@@ -88,6 +88,13 @@ impl AutoRun {
             summary: String::new(),
         }
     }
+
+    fn prepare_succeeded(&mut self, gain: f64, oscillator_before: f64) {
+        self.phase = AutoPhase::Gain;
+        self.gain_before = Some(gain);
+        self.oscillator_before = Some(oscillator_before);
+        self.settle_until = Some(Instant::now() + Duration::from_millis(900));
+    }
 }
 
 impl AutoEqApp {
@@ -121,6 +128,7 @@ impl AutoEqApp {
         }
         let run_id = self.next_auto_id;
         self.next_auto_id = self.next_auto_id.wrapping_add(1).max(1);
+        self.late_prepare_restore = None;
         self.auto_run = Some(AutoRun::new(run_id, self.settings.auto_passes));
         self.proposal = None;
         self.proposal_expected = None;
@@ -144,7 +152,11 @@ impl AutoEqApp {
             // Stop may have arrived while the worker was still preparing. The
             // worker has already repointed the RTA and started the oscillator,
             // so undo that here instead of attaching it to a cancelled run.
-            if !self.auto_active() {
+            if !self.auto_active()
+                && !self.measure_state.active()
+                && !self.balance_running
+                && !self.awaiting_apply
+            {
                 if let Ok((previous, _)) = result {
                     let index = self.settings.oscillator_index;
                     self.ensure_writes();
@@ -161,9 +173,7 @@ impl AutoEqApp {
             Ok((previous, gain)) => {
                 if let Some(run) = self.auto_run.as_mut() {
                     run.rta_original = Some(previous.clone());
-                    run.gain_before = Some(gain);
-                    run.oscillator_before = Some(self.settings.oscillator_level_db);
-                    run.settle_until = Some(Instant::now() + Duration::from_millis(900));
+                    run.prepare_succeeded(gain, self.settings.oscillator_level_db);
                 }
                 self.rta_config_before = Some(previous);
                 self.input_gain = Some(gain);
@@ -217,8 +227,15 @@ impl AutoEqApp {
         run.phase = AutoPhase::Cancelled;
         run.summary = "Stopped by the user.".into();
         run.next_at = None;
+        if self.measure_state.active() {
+            self.late_prepare_restore = self
+                .auto_run
+                .as_ref()
+                .and_then(|run| run.rta_original.clone());
+        }
         self.measure_state = MeasureState::Idle;
         self.osc_started = false;
+        self.awaiting_apply = false;
         let reason = "Automatic tune stopped. The oscillator is muted and the WING RTA settings \
                       were restored."
             .to_string();
@@ -443,21 +460,16 @@ impl AutoEqApp {
         if let Some(run) = self.auto_run.as_mut() {
             run.last_rms = Some(measured_rms);
         }
-        let passes_done = self
-            .auto_run
-            .as_ref()
-            .map(|r| r.pass >= r.max_passes)
-            .unwrap_or(false);
         // Compare the measured response, not the solver's prediction. The
         // prediction only describes the next proposal; this measurement is what
         // the room actually did after the previous apply.
-        let no_improvement = self
-            .auto_run
-            .as_ref()
-            .map(|r| r.pass > 0 && baseline - measured_rms <= 0.5)
-            .unwrap_or(false);
-        let done =
-            proposal.bands_changed == 0 || measured_rms <= 1.0 || no_improvement || passes_done;
+        let done = auto_should_finish(
+            proposal.bands_changed,
+            measured_rms,
+            baseline,
+            self.auto_run.as_ref().map(|r| r.pass).unwrap_or(0),
+            self.auto_run.as_ref().map(|r| r.max_passes).unwrap_or(0),
+        );
         if done {
             self.auto_succeed();
             return;
@@ -518,8 +530,15 @@ impl AutoEqApp {
         } else {
             return;
         }
+        if self.measure_state.active() {
+            self.late_prepare_restore = self
+                .auto_run
+                .as_ref()
+                .and_then(|run| run.rta_original.clone());
+        }
         self.measure_state = MeasureState::Idle;
         self.osc_started = false;
+        self.awaiting_apply = false;
         self.auto_stop_noise_restore();
         notify_completion("WING AutoEQ stopped", &reason);
         self.error(reason);
@@ -529,7 +548,7 @@ impl AutoEqApp {
         let (oscillator_before, rta_original) = self
             .auto_run
             .as_mut()
-            .map(|run| (run.oscillator_before.take(), run.rta_original.clone()))
+            .map(|run| (run.oscillator_before.take(), run.rta_original.take()))
             .unwrap_or((None, None));
         let index = self.settings.oscillator_index;
         self.wing.send(WingCommand::StopOscillator(index));
@@ -576,6 +595,19 @@ fn phase_after_measurement(phase: AutoPhase) -> AutoPhase {
     }
 }
 
+fn auto_should_finish(
+    bands_changed: usize,
+    measured_rms: f64,
+    baseline_rms: f64,
+    pass: u8,
+    max_passes: u8,
+) -> bool {
+    bands_changed == 0
+        || measured_rms <= 1.0
+        || (pass > 0 && baseline_rms - measured_rms <= 0.5)
+        || pass >= max_passes
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -597,5 +629,24 @@ mod tests {
     fn auto_pass_count_is_bounded() {
         assert_eq!(AutoRun::new(1, 0).max_passes, 1);
         assert_eq!(AutoRun::new(1, 99).max_passes, 5);
+    }
+
+    #[test]
+    fn accepted_preparation_enters_gain_setup() {
+        let mut run = AutoRun::new(1, 3);
+        run.prepare_succeeded(-10.0, -20.0);
+        assert_eq!(run.phase, AutoPhase::Gain);
+        assert_eq!(run.gain_before, Some(-10.0));
+        assert_eq!(run.oscillator_before, Some(-20.0));
+    }
+
+    #[test]
+    fn finishes_on_target_exhausted_passes_or_no_improvement() {
+        assert!(auto_should_finish(0, 8.0, 8.0, 0, 3));
+        assert!(auto_should_finish(5, 1.0, 8.0, 0, 3));
+        assert!(!auto_should_finish(5, 4.8, 5.0, 0, 3));
+        assert!(auto_should_finish(5, 4.9, 5.0, 1, 3));
+        assert!(auto_should_finish(5, 4.0, 5.0, 3, 3));
+        assert!(!auto_should_finish(5, 4.0, 5.0, 2, 3));
     }
 }

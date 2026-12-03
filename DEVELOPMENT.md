@@ -19,13 +19,13 @@ Last verified: 2026-12-03. Rust 1.98.1, macOS, workspace at `wing-autoeq/`.
 ```text
 cargo check --workspace        clean (no warnings)
 cargo fmt --all -- --check     clean
-cargo test --workspace         101 passed, 0 failed
+cargo test --workspace         103 passed, 0 failed
 cargo run -p wing-autoeq -- --selftest
   audio DSP: OK; optimizer: 1.47 dB improvement
   PASS
 ```
 
-Test breakdown: app 16, audio-engine 5 unit + 3 C++ parity, geq 10, measurement
+Test breakdown: app 18, audio-engine 5 unit + 3 C++ parity, geq 10, measurement
 16, optimizer 13, storage 11, target-curves 8, wing-controller 19 (mock console).
 The app suite covers the measurement routing binding, apply-versus-restore
 completion semantics, WING USB device detection, permission-state mapping and

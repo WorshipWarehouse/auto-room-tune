@@ -474,6 +474,9 @@ fn run(commands: Receiver<WingCommand>, events: Sender<WingEvent>, cancel: Arc<A
                 );
                 match result {
                     Ok((geq, state, routed, rta_previous)) => {
+                        if let Some(previous) = &rta_previous {
+                            prepared_rta_previous = Some(previous.clone());
+                        }
                         let _ = events.send(WingEvent::MeasurementPrepared {
                             slot,
                             geq,
