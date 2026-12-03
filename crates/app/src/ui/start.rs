@@ -4,313 +4,193 @@ use crate::*;
 use eframe::egui;
 use egui::*;
 
-enum NextAction {
-    Setup,
-    StartAudio,
-    Measure,
-    Tune,
-    Generate,
-}
-
-struct NextStep {
-    title: &'static str,
-    detail: String,
-    button: &'static str,
-    action: NextAction,
-}
-
 impl AutoEqApp {
     pub(crate) fn ui_start(&mut self, ui: &mut egui::Ui) {
-        page_title(
+        page_header(
             ui,
-            "Start",
-            "One path: connect, measure, correct. Wireless over the WING network; read-only until you confirm a write.",
+            "Guided room tuning",
+            "Tune your room",
+            "Three steps, one wireless connection. The app listens through the WING, writes the correction, and checks the result.",
         );
 
-        let step = self.next_step();
-        highlight_card(ui, |ui| {
-            ui.label(RichText::new("NEXT STEP").size(9.5).strong().color(ACCENT));
-            ui.add_space(2.0);
-            ui.label(RichText::new(step.title).size(19.0).strong().color(TEXT));
-            ui.label(RichText::new(&step.detail).size(11.5).color(MUTED));
-            ui.add_space(10.0);
-            if ui.add(accent_button(step.button)).clicked() {
-                match step.action {
-                    NextAction::Setup => self.tab = Tab::Setup,
-                    NextAction::StartAudio => self.start_audio(),
-                    NextAction::Measure => self.tab = Tab::Measure,
-                    NextAction::Tune => self.tab = Tab::Tune,
-                    NextAction::Generate => {
-                        self.generate_proposal();
-                        self.tab = Tab::Tune;
-                    }
-                }
-            }
-        });
-
-        ui.add_space(10.0);
-        self.auto_tune_card(ui);
-
-        ui.add_space(10.0);
-        let console_detail = match &self.identity {
-            Some(id) => format!("Connected to {} at {}", id.name, id.host),
-            None => "Not connected".into(),
-        };
-        let selected_device = self
-            .settings
-            .audio_device
-            .as_ref()
-            .and_then(|id| self.devices.iter().find(|d| &d.id == id));
-        let input_detail = if self.wants_rta() {
-            if self.rta_last_seen.is_some() && self.identity.is_some() {
-                format!(
-                    "WING network RTA · CH{} · no USB cable",
-                    self.settings.mic_channel
-                )
-            } else if self.identity.is_some() {
-                "Connected; waiting for WING RTA".into()
-            } else {
-                "Connect the WING network input".into()
-            }
-        } else if self.audio_status.running {
-            format!(
-                "{} · {} Hz · channel {}",
-                short(&self.audio_status.device_name, 30),
-                self.audio_status.sample_rate,
-                self.audio_status.channel + 1
-            )
-        } else if selected_device.map(is_wing_audio_device).unwrap_or(false) {
-            "WING USB input ready".into()
-        } else if self.devices.is_empty() {
-            "No input device found".into()
+        let current = if self.identity.is_none() {
+            Some(Tab::Setup)
+        } else if !self.measurement_usable {
+            Some(Tab::Measure)
         } else {
-            "Capture stopped".into()
+            Some(Tab::Tune)
         };
-        let measure_detail = match &self.measurement {
-            Some(m) if self.measurement_usable => {
-                format!("{:.1} s · quality checks passed", m.duration_s)
-            }
-            Some(_) => "Failed quality checks".into(),
-            None => "Not measured yet".into(),
-        };
-        let correction_detail = if let Some(receipt) = &self.last_receipt {
-            format!("Applied and verified on FX{}", receipt.slot)
-        } else if self.proposal.is_some() {
-            "Correction ready to review".into()
-        } else {
-            "Not generated yet".into()
-        };
-
-        let rows = [
-            (
-                1usize,
-                "Connect the console",
-                console_detail,
-                self.identity.is_some(),
-                Tab::Setup,
-            ),
-            (
-                2,
-                if self.wants_rta() {
-                    "Set up the wireless measurement"
-                } else {
-                    "Set up the WING USB input"
-                },
-                input_detail,
-                self.input_ready(),
-                Tab::Setup,
-            ),
-            (
-                3,
-                "Measure the room",
-                measure_detail,
-                self.measurement_usable,
-                Tab::Measure,
-            ),
-            (
-                4,
-                "Correct the response",
-                correction_detail,
-                self.last_receipt.is_some(),
-                Tab::Tune,
-            ),
-        ];
-        let mut open = None;
-        card(ui, "Progress", |ui| {
-            for (index, (number, title, detail, ok, tab)) in rows.iter().enumerate() {
-                if index > 0 {
-                    ui.add_space(7.0);
-                }
-                progress_row(ui, *number, title, detail, *ok, *tab, &mut open);
-            }
-        });
-        if let Some(tab) = open {
+        if let Some(tab) = workflow_rail(
+            ui,
+            current,
+            self.identity.is_some(),
+            self.measurement_usable,
+            self.last_receipt.is_some(),
+        ) {
             self.tab = tab;
         }
 
         ui.add_space(8.0);
-        card(ui, "Signal path", |ui| {
-            signal_row(
-                ui,
-                "Mic",
-                if self.wants_rta() {
-                    "WING input → WING network RTA → this app"
-                } else {
-                    "WING input → USB audio → this app"
-                },
-            );
-            signal_row(ui, "Pink noise", "WING oscillator → PA");
-            signal_row(ui, "Correction", "this app → WING 31-band GEQ");
-            ui.add_space(4.0);
-            ui.label(
-                RichText::new(if self.wants_rta() {
-                    "Only the WING's network connection is used for measurement. The Mac can \
-                         be anywhere on the same network; no USB cable and no one needs to stay \
-                         in the room."
-                } else {
-                    "Measure, apply, measure again — repeat until the response is flat or \
-                         matches the goal."
-                })
-                .size(10.5)
+        self.auto_tune_card(ui);
+
+        ui.add_space(6.0);
+        ui.label(
+            RichText::new("SYSTEM STATUS")
+                .size(9.0)
+                .strong()
                 .color(MUTED),
+        );
+        ui.add_space(4.0);
+
+        let console_value = self
+            .identity
+            .as_ref()
+            .map(|id| short(&id.name, 18))
+            .unwrap_or_else(|| "Not connected".into());
+        let console_detail = self
+            .identity
+            .as_ref()
+            .map(|id| id.host.clone())
+            .unwrap_or_else(|| "Connect the WING to begin".into());
+        let console_tone = if self.identity.is_some() { OK } else { DANGER };
+        let rta_value = if !self.wants_rta() {
+            if self.audio_status.running {
+                "USB input running".into()
+            } else {
+                "USB input stopped".into()
+            }
+        } else if self.identity.is_none() {
+            "Waiting for console".into()
+        } else if self.rta_live() {
+            format!("CH{} · streaming", self.settings.mic_channel)
+        } else {
+            "No recent RTA stream".into()
+        };
+        let rta_detail = if !self.wants_rta() {
+            if self.audio_status.running {
+                format!(
+                    "{} · {} Hz",
+                    self.audio_status.device_name, self.audio_status.sample_rate
+                )
+            } else {
+                "USB fallback · automatic tune needs the network".into()
+            }
+        } else {
+            self.rta_frame
+                .as_ref()
+                .map(|frame| format!("Input {:+.1} dB · no USB cable", frame.input_db))
+                .unwrap_or_else(|| "Wireless RTA will start automatically".into())
+        };
+        let rta_tone = if !self.wants_rta() {
+            if self.audio_status.running {
+                OK
+            } else {
+                MUTED
+            }
+        } else if self.rta_live() {
+            OK
+        } else if self.identity.is_some() {
+            WARN
+        } else {
+            MUTED
+        };
+        let target_value = match (&self.destination, self.geq_slot) {
+            (Some(destination), Some(slot)) => format!("{} · FX{}", destination, slot),
+            _ => "Not selected".into(),
+        };
+        let target_detail = format!("Goal: {} · 31-band GEQ", self.goal_label());
+        let target_tone = if self.destination.is_some()
+            && self.geq_slot.is_some()
+            && self.geq_current.is_some()
+        {
+            OK
+        } else {
+            MUTED
+        };
+
+        let mut open = None;
+        ui.columns(3, |cols| {
+            if status_tile(
+                &mut cols[0],
+                "Console",
+                &console_value,
+                &console_detail,
+                console_tone,
+                "Open connect",
+            ) {
+                open = Some((Tab::Setup, 0));
+            }
+            if status_tile(
+                &mut cols[1],
+                if self.wants_rta() {
+                    "Wireless RTA"
+                } else {
+                    "USB input"
+                },
+                &rta_value,
+                &rta_detail,
+                rta_tone,
+                "Open setup",
+            ) {
+                open = Some((Tab::Setup, 1));
+            }
+            if status_tile(
+                &mut cols[2],
+                "GEQ target",
+                &target_value,
+                &target_detail,
+                target_tone,
+                "Choose target",
+            ) {
+                open = Some((Tab::Setup, 2));
+            }
+        });
+        if let Some((tab, step)) = open {
+            self.setup_step = step;
+            self.tab = tab;
+        }
+
+        ui.add_space(10.0);
+        ui.label(
+            RichText::new("HOW IT WORKS")
+                .size(9.0)
+                .strong()
+                .color(MUTED),
+        );
+        ui.add_space(6.0);
+        ui.columns(3, |cols| {
+            brief_tile(
+                &mut cols[0],
+                "01",
+                "Connect",
+                "Plug the reference mic into the WING input you chose (CH1 by default), then join the console's network.",
+            );
+            brief_tile(
+                &mut cols[1],
+                "02",
+                "Measure",
+                "Place the mic where people sit. The WING plays pink noise and streams its RTA to this Mac wirelessly.",
+            );
+            brief_tile(
+                &mut cols[2],
+                "03",
+                "Apply",
+                "The app writes a safe 31-band correction, verifies every band, and tells you when the room is ready.",
             );
         });
 
-        ui.add_space(8.0);
+        ui.add_space(12.0);
         ui.label(
             RichText::new(
-                "Console writes only happen after confirmation. A full snapshot is saved first \
-                 and verified afterwards.",
+                "Nothing is written to the console without one clear confirmation. Every change is \
+                 snapshotted first and can be undone.",
             )
             .size(10.0)
             .color(MUTED),
         );
     }
 
-    fn next_step(&self) -> NextStep {
-        if self.measure_state.active() {
-            return NextStep {
-                title: "Measurement in progress",
-                detail: self.measure_state_text(),
-                button: "View measurement",
-                action: NextAction::Measure,
-            };
-        }
-        if self.identity.is_none() {
-            return NextStep {
-                title: "Connect your WING",
-                detail: "Enter the console's IP address, or discover it on the local network."
-                    .into(),
-                button: "Open setup",
-                action: NextAction::Setup,
-            };
-        }
-        if !self.input_ready() {
-            if self.wants_rta() {
-                return NextStep {
-                    title: "Waiting for the WING network RTA",
-                    detail: "The app reads the console RTA over the network. Check the WING \
-                             connection, then confirm the mic input channel in Setup."
-                        .into(),
-                    button: "Open setup",
-                    action: NextAction::Setup,
-                };
-            }
-            let device = self
-                .settings
-                .audio_device
-                .as_ref()
-                .and_then(|id| self.devices.iter().find(|d| &d.id == id))
-                .map(|d| (d.name.clone(), is_wing_audio_device(d)));
-            return match device {
-                Some((name, true)) => NextStep {
-                    title: "Start the WING USB input",
-                    detail: format!("Open the WING USB input ({name}) for capture."),
-                    button: "Start capture",
-                    action: NextAction::StartAudio,
-                },
-                Some((name, false)) => NextStep {
-                    title: "Start the microphone",
-                    detail: format!("Open {name} for capture."),
-                    button: "Start capture",
-                    action: NextAction::StartAudio,
-                },
-                None => NextStep {
-                    title: "Choose the WING USB input",
-                    detail: "Select the measurement input in Setup.".into(),
-                    button: "Open setup",
-                    action: NextAction::Setup,
-                },
-            };
-        }
-        if self.destination.is_none() || self.geq_slot.is_none() || self.geq_current.is_none() {
-            return NextStep {
-                title: "Choose what to correct",
-                detail: "Select the strip and GEQ slot, then read the current curve.".into(),
-                button: "Open setup",
-                action: NextAction::Setup,
-            };
-        }
-        if !self.measurement_usable {
-            return if self.measurement.is_some() {
-                NextStep {
-                    title: "Measure again",
-                    detail: "The last measurement failed its quality checks. Check the input \
-                             level and try again."
-                        .into(),
-                    button: "Open measure",
-                    action: NextAction::Measure,
-                }
-            } else {
-                NextStep {
-                    title: "Measure the room",
-                    detail: "The WING plays pink noise while its USB microphone input captures \
-                             the room. Keep the room quiet."
-                        .into(),
-                    button: "Open measure",
-                    action: NextAction::Measure,
-                }
-            };
-        }
-        if self.last_receipt.is_some() {
-            return NextStep {
-                title: "Verify the result",
-                detail: format!(
-                    "The correction was written and verified. Measure again to see whether the \
-                     room now matches {}.",
-                    self.goal_label()
-                ),
-                button: "Open measure",
-                action: NextAction::Measure,
-            };
-        }
-        if let Some(proposal) = &self.proposal {
-            return NextStep {
-                title: "Apply the correction",
-                detail: format!(
-                    "{} bands · RMS {:.2} → {:.2} dB. Review every change before writing toward \
-                     {}.",
-                    proposal.bands_changed,
-                    proposal.rms_error_before_db,
-                    proposal.rms_error_after_db,
-                    self.goal_label()
-                ),
-                button: "Review & apply",
-                action: NextAction::Tune,
-            };
-        }
-        NextStep {
-            title: "Generate a correction",
-            detail: format!(
-                "Turn this measurement into a constrained 31-band GEQ change toward {}.",
-                self.goal_label()
-            ),
-            button: "Generate correction",
-            action: NextAction::Generate,
-        }
-    }
-
-    fn auto_tune_card(&mut self, ui: &mut egui::Ui) {
+    pub(crate) fn auto_tune_card(&mut self, ui: &mut egui::Ui) {
         let run = self.auto_run.as_ref().map(|r| {
             (
                 r.phase,
@@ -319,91 +199,191 @@ impl AutoEqApp {
                 r.baseline_rms,
                 r.last_rms,
                 r.summary.clone(),
+                r.started.elapsed().as_secs(),
             )
         });
-        match run {
-            Some((phase, pass, max_passes, _baseline, last, _summary)) if phase.running() => {
-                highlight_card(ui, |ui| {
-                    ui.label(
-                        RichText::new("AUTOMATIC ROOM TUNE")
-                            .size(9.5)
-                            .strong()
-                            .color(ACCENT),
-                    );
-                    ui.add_space(2.0);
-                    ui.horizontal(|ui| {
-                        ui.add(egui::Spinner::new().size(16.0));
-                        ui.label(RichText::new(phase.label()).size(16.0).strong().color(TEXT));
-                    });
-                    ui.label(
-                        RichText::new(format!(
-                            "Pass {} of {} · {} · the oscillator and console are controlled by the \
-                             app",
+        highlight_card(ui, |ui| match run {
+            Some((phase, pass, max_passes, _baseline, last, _summary, elapsed))
+                if phase.running() =>
+            {
+                auto_card_intro(
+                    ui,
+                    "● AUTOMATIC ROOM TUNE",
+                    ACCENT,
+                    "HANDS-FREE · WIRELESS",
+                    phase.label(),
+                    "You can leave the room. The WING is playing the test noise, and this \
+                     app is listening, correcting and checking its own work.",
+                    true,
+                );
+                ui.add_space(12.0);
+                stage_row(ui, phase);
+                ui.add_space(10.0);
+                let fraction = phase_fraction(phase, pass, max_passes);
+                ui.add(
+                    egui::ProgressBar::new(fraction)
+                        .fill(ACCENT)
+                        .desired_width(ui.available_width())
+                        .text(format!(
+                            "Pass {} of {} · {}",
                             pass.max(1),
                             max_passes,
                             last.map(|v| format!("RMS {v:.2} dB"))
-                                .unwrap_or_else(|| "measuring".into())
-                        ))
-                        .size(11.0)
-                        .color(MUTED),
-                    );
-                    ui.add_space(8.0);
-                    if ui
-                        .add(egui::Button::new("Stop automatic tune").fill(DANGER))
-                        .clicked()
-                    {
-                        self.stop_auto_tune();
-                    }
-                });
+                                .unwrap_or_else(|| format!("{elapsed} s elapsed"))
+                        )),
+                );
+                ui.add_space(10.0);
+                if ui
+                    .add(
+                        egui::Button::new(RichText::new("Stop automatic tune").color(DANGER))
+                            .fill(Color32::TRANSPARENT)
+                            .stroke(Stroke::new(1.0, DANGER.gamma_multiply(0.7)))
+                            .min_size(Vec2::new(0.0, 32.0)),
+                    )
+                    .clicked()
+                {
+                    self.stop_auto_tune();
+                }
             }
-            Some((phase, _pass, _max, baseline, last, summary)) => {
-                let color = if phase == AutoPhase::Done { OK } else { WARN };
-                highlight_card(ui, |ui| {
-                    ui.label(
-                        RichText::new(if phase == AutoPhase::Done {
-                            "ROOM TUNED"
-                        } else {
-                            "AUTOMATIC TUNE STOPPED"
-                        })
-                        .size(9.5)
-                        .strong()
-                        .color(color),
-                    );
-                    ui.label(RichText::new(phase.label()).size(16.0).strong().color(TEXT));
-                    ui.label(RichText::new(&summary).size(11.5).color(MUTED));
-                    if let (Some(before), Some(after)) = (baseline, last) {
-                        ui.label(
-                            RichText::new(format!("RMS error {before:.2} → {after:.2} dB"))
-                                .size(11.0)
-                                .color(TEXT),
-                        );
+            Some((phase, _pass, _max, baseline, last, summary, _elapsed)) => {
+                let done = phase == AutoPhase::Done;
+                let color = if done { OK } else { WARN };
+                let body = if summary.is_empty() {
+                    if done {
+                        "The correction is written and verified."
+                    } else {
+                        "The run stopped before it finished."
                     }
-                    ui.add_space(8.0);
+                } else {
+                    &summary
+                };
+                auto_card_intro(
+                    ui,
+                    if done {
+                        "● ROOM TUNED"
+                    } else {
+                        "● AUTOMATIC TUNE STOPPED"
+                    },
+                    color,
+                    if done {
+                        "READY FOR SERVICE"
+                    } else {
+                        "CHECK THE NEXT STEP"
+                    },
+                    phase.label(),
+                    body,
+                    false,
+                );
+                if let (Some(before), Some(after)) = (baseline, last) {
+                    ui.add_space(10.0);
                     ui.horizontal(|ui| {
-                        if phase == AutoPhase::Done && ui.button("Review tune").clicked() {
-                            self.tab = Tab::Tune;
-                        }
-                        if action_button(ui, self.can_auto_tune(), "Run again").clicked() {
-                            self.confirm = Some(Confirm::AutoTune);
-                        }
+                        stat(ui, "Before", format!("{before:.2} dB RMS"));
+                        stat(ui, "After", format!("{after:.2} dB RMS"));
+                        stat(
+                            ui,
+                            "Improvement",
+                            format!("{:.2} dB", (before - after).max(0.0)),
+                        );
                     });
+                }
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    if done && ui.add(accent_button("Review correction")).clicked() {
+                        self.tab = Tab::Tune;
+                    }
+                    let tune_again = if done {
+                        ui.add_enabled(self.can_auto_tune(), secondary_button("Tune again"))
+                    } else {
+                        action_button(ui, self.can_auto_tune(), "Tune again")
+                    };
+                    if tune_again.clicked() {
+                        self.confirm = Some(Confirm::AutoTune);
+                    }
+                    if ui.add(secondary_button("Open setup")).clicked() {
+                        self.tab = Tab::Setup;
+                    }
                 });
             }
             None => {
-                card(ui, "Automatic room tune", |ui| {
+                if !self.wants_rta() {
+                    auto_card_intro(
+                        ui,
+                        "● AUTOMATIC ROOM TUNE",
+                        ACCENT,
+                        "",
+                        "Automatic tune needs the wireless RTA",
+                        "The hands-off path uses the WING's network RTA to set gain \
+                         and verify every pass. USB audio stays available for a manual \
+                         measurement, but it cannot run the automatic tune.",
+                        false,
+                    );
+                    ui.add_space(10.0);
+                    ui.horizontal(|ui| {
+                        if ui.add(accent_button("Use wireless RTA")).clicked() {
+                            self.use_wireless_rta();
+                            self.tab = Tab::Setup;
+                        }
+                        if ui.add(secondary_button("Open setup")).clicked() {
+                            self.tab = Tab::Setup;
+                        }
+                    });
+                    return;
+                }
+                auto_card_intro(
+                    ui,
+                    "● AUTOMATIC ROOM TUNE",
+                    ACCENT,
+                    "ONE CONFIRMATION · HANDS-FREE",
+                    "Let the app tune the room",
+                    "The WING plays pink noise. The app sets the mic gain, listens \
+                     through the console's network RTA, writes a safe 31-band \
+                     correction, and verifies it. You can leave the room; macOS \
+                     notifies you when the room is ready.",
+                    false,
+                );
+                ui.add_space(12.0);
+                let ready = self.can_auto_tune();
+                ui.horizontal(|ui| {
+                    if ready {
+                        if ui.add(accent_button("Start automatic tune")).clicked() {
+                            self.confirm = Some(Confirm::AutoTune);
+                        }
+                        if ui.add(secondary_button("Review setup")).clicked() {
+                            self.tab = Tab::Setup;
+                        }
+                    } else if ui.add(accent_button("Finish setup")).clicked() {
+                        self.tab = Tab::Setup;
+                    }
+                });
+                if !ready {
+                    ui.add_space(10.0);
+                    ui.horizontal_wrapped(|ui| {
+                        checklist(ui, "WING network", self.identity.is_some());
+                        checklist(ui, "RTA stream", self.rta_live());
+                        checklist(ui, "GEQ read", self.geq_current.is_some());
+                        checklist(ui, "Target", self.destination.is_some());
+                    });
                     ui.label(
                         RichText::new(
-                            "Hands-off: the app sets the mic gain, raises the WING pink noise, \
-                             measures, writes the GEQ, verifies the result, and repeats until the \
-                             room matches the goal. You can leave the room; macOS notifies you \
-                             when it is done.",
+                            "Finish these checks in Setup, then come back here. The default \
+                             wireless path needs no USB cable.",
                         )
-                        .size(11.0)
-                        .color(TEXT),
+                        .size(10.0)
+                        .color(MUTED),
+                    );
+                } else {
+                    ui.add_space(8.0);
+                    ui.label(
+                        RichText::new(
+                            "The app will play the test noise, set the gain, measure, \
+                             correct and verify without further clicks.",
+                        )
+                        .size(10.0)
+                        .color(MUTED),
                     );
                     ui.add_space(6.0);
                     ui.horizontal(|ui| {
-                        ui.label("Passes");
+                        ui.label(RichText::new("PASSES").size(8.5).strong().color(MUTED));
                         let response = ui.add(
                             egui::DragValue::new(&mut self.settings.auto_passes)
                                 .range(1..=5)
@@ -413,83 +393,102 @@ impl AutoEqApp {
                             self.persist_settings();
                         }
                         ui.label(
-                            RichText::new("Stops early when the response is within 1 dB RMS or no longer improves.")
-                                .size(10.5)
+                            RichText::new("stops early when the room is close enough")
+                                .size(9.5)
                                 .color(MUTED),
                         );
                     });
-                    ui.add_space(8.0);
-                    if action_button(ui, self.can_auto_tune(), "Start automatic tune").clicked() {
-                        self.confirm = Some(Confirm::AutoTune);
-                    }
-                    if !self.can_auto_tune() {
-                        ui.add_space(4.0);
-                        ui.horizontal_wrapped(|ui| {
-                            checklist(ui, "WING network", self.identity.is_some());
-                            checklist(ui, "RTA stream", self.rta_frame.is_some());
-                            checklist(ui, "GEQ read", self.geq_current.is_some());
-                            checklist(ui, "Destination", self.destination.is_some());
-                        });
-                    } else {
-                        ui.label(
-                            RichText::new(
-                                "One confirmation arms the whole run. Snapshot and write verification \
-                                 stay on for every GEQ pass.",
-                            )
-                            .size(10.0)
-                            .color(MUTED),
-                        );
-                    }
-                });
+                }
             }
-        }
+        });
     }
 }
 
-fn signal_row(ui: &mut egui::Ui, label: &str, value: &str) {
-    ui.horizontal(|ui| {
-        ui.add_sized(
-            [76.0, 18.0],
-            egui::Label::new(RichText::new(label).size(10.5).color(MUTED)),
-        );
-        ui.label(RichText::new(value).size(11.0).color(TEXT));
+fn brief_tile(ui: &mut egui::Ui, number: &str, title: &str, body: &str) {
+    egui::Frame::new()
+        .fill(PANEL)
+        .stroke(Stroke::new(1.0, BORDER))
+        .corner_radius(6.0)
+        .inner_margin(egui::Margin::same(14))
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.label(RichText::new(number).size(10.0).strong().color(ACCENT));
+            ui.label(RichText::new(title).size(13.0).strong().color(TEXT));
+            ui.label(RichText::new(body).size(10.0).color(MUTED));
+        });
+}
+
+fn stage_row(ui: &mut egui::Ui, phase: AutoPhase) {
+    let stages = [
+        (AutoPhase::Preparing, "PREPARE"),
+        (AutoPhase::Gain, "GAIN"),
+        (AutoPhase::Measure, "MEASURE"),
+        (AutoPhase::Analyze, "SOLVE"),
+        (AutoPhase::Apply, "APPLY"),
+        (AutoPhase::Verify, "VERIFY"),
+    ];
+    ui.horizontal_wrapped(|ui| {
+        for (stage, label) in stages {
+            let active =
+                phase == stage || (stage == AutoPhase::Preparing && phase == AutoPhase::Gain);
+            let (fill, text_color) = if active {
+                (ACCENT.gamma_multiply(0.18), ACCENT)
+            } else {
+                (PANEL, MUTED)
+            };
+            egui::Frame::new()
+                .fill(fill)
+                .stroke(Stroke::new(1.0, if active { ACCENT } else { BORDER }))
+                .corner_radius(3.0)
+                .inner_margin(egui::Margin::symmetric(8, 3))
+                .show(ui, |ui| {
+                    ui.label(RichText::new(label).size(8.5).strong().color(text_color));
+                });
+        }
     });
 }
 
-fn progress_row(
+fn phase_fraction(phase: AutoPhase, pass: u8, max_passes: u8) -> f32 {
+    let within_pass = match phase {
+        AutoPhase::Preparing => 0.02,
+        AutoPhase::Gain => 0.06,
+        AutoPhase::Measure => 0.14,
+        AutoPhase::Analyze => 0.32,
+        AutoPhase::Apply => 0.56,
+        AutoPhase::Verify => 0.80,
+        AutoPhase::Done => 1.0,
+        AutoPhase::Failed | AutoPhase::Cancelled => 0.0,
+    };
+    ((pass as f32 + within_pass) / max_passes.max(1) as f32).clamp(0.0, 1.0)
+}
+fn auto_card_intro(
     ui: &mut egui::Ui,
-    number: usize,
+    kicker: &str,
+    kicker_color: Color32,
+    corner: &str,
     title: &str,
-    detail: &str,
-    ok: bool,
-    tab: Tab,
-    open: &mut Option<Tab>,
+    body: &str,
+    spinner: bool,
 ) {
     ui.horizontal(|ui| {
-        let (badge, _) = ui.allocate_exact_size(Vec2::new(22.0, 22.0), Sense::hover());
-        if ok {
-            ui.painter()
-                .circle_filled(badge.center(), 9.0, OK.gamma_multiply(0.25));
+        ui.label(RichText::new(kicker).size(9.0).strong().color(kicker_color));
+        if !corner.is_empty() {
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.label(RichText::new(corner).size(9.0).strong().color(MUTED));
+            });
         }
-        ui.painter().text(
-            badge.center(),
-            Align2::CENTER_CENTER,
-            if ok {
-                "✓".to_string()
-            } else {
-                number.to_string()
-            },
-            FontId::proportional(11.0),
-            if ok { OK } else { MUTED },
-        );
-        ui.vertical(|ui| {
-            ui.label(RichText::new(title).size(11.5).strong().color(TEXT));
-            ui.label(RichText::new(detail).size(10.5).color(MUTED));
-        });
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            if ui.small_button("Open").clicked() {
-                *open = Some(tab);
-            }
-        });
     });
+    ui.add_space(4.0);
+    if spinner {
+        ui.horizontal(|ui| {
+            ui.add(egui::Spinner::new().size(18.0).color(ACCENT));
+            ui.label(RichText::new(title).size(23.0).strong().color(TEXT));
+        });
+    } else {
+        ui.label(RichText::new(title).size(23.0).strong().color(TEXT));
+    }
+    ui.add(
+        egui::Label::new(RichText::new(body).size(11.5).color(MUTED))
+            .wrap_mode(egui::TextWrapMode::Wrap),
+    );
 }

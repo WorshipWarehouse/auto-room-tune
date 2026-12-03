@@ -59,10 +59,14 @@ live connectivity.
 
 - No physical WING was connected.
 - No real microphone or loudspeaker measurement was taken.
-- The GUI was launched and all five pages were visually inspected at 1120×720
-  and 1460×960 content sizes. The larger pass used a temporary 1680×1050 display
-  mode and auto-hidden Dock; both were restored. Populated result states,
-  dialogs, scrolling, target editing and target dragging remain unverified.
+- The GUI was launched and all five pages (**Room tune**, **Connect**, **Measure**,
+  **Review**, **History**) were visually inspected at 1120×720 and 1460×960
+  content sizes. The larger pass used a temporary 1680×1050 display mode and
+  auto-hidden Dock; both were restored. The console rail, numbered sidebar,
+  automatic-tune hero, status tiles, three-step setup wizard and empty states
+  were checked. Populated
+  result states, dialogs, scrolling, target editing and target dragging remain
+  unverified.
 - Target-point dragging was compiled but not exercised.
 - No Developer ID-signed or notarised `.app` has been produced or verified. The
   release workflow and packaging script exist, but the signing secrets are not

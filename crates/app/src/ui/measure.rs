@@ -7,17 +7,41 @@ use storage::MeasurementSource;
 
 impl AutoEqApp {
     pub(crate) fn ui_measure(&mut self, ui: &mut egui::Ui) {
-        page_title(
+        page_header(
             ui,
-            "Measure",
+            "Step 2 · listen to the room",
+            "Measure & tune",
             if self.wants_rta() {
-                "The WING plays pink noise and streams its RTA to this app over the network."
+                "The WING plays pink noise and streams its RTA to this Mac over the network. No USB cable and no one needs to stay in the room."
             } else {
                 "The WING plays pink noise while its USB microphone input captures the room."
             },
         );
 
-        card(ui, "Measurement", |ui| {
+        if let Some(tab) = workflow_rail(
+            ui,
+            Some(Tab::Measure),
+            self.identity.is_some(),
+            self.measurement_usable,
+            self.last_receipt.is_some(),
+        ) {
+            self.tab = tab;
+        }
+        ui.add_space(12.0);
+        self.auto_tune_card(ui);
+
+        ui.add_space(12.0);
+
+        card(ui, "Manual measurement · advanced", |ui| {
+            ui.label(
+                RichText::new(
+                    "The automatic tune above already measures and repeats. Use this single \
+                     measurement only when you want to verify the result yourself.",
+                )
+                .size(10.0)
+                .color(MUTED),
+            );
+            ui.add_space(4.0);
             if self.measure_state.active() {
                 let status = self.measure_state_text();
                 let progress = match &self.measure_state {
@@ -114,12 +138,12 @@ impl AutoEqApp {
         });
 
         ui.add_space(8.0);
-        card(ui, "Speaker balance", |ui| {
+        card(ui, "Left / right speaker check", |ui| {
             ui.label(
                 RichText::new(
-                    "Measure the left and right sides separately by steering the oscillator-fed \
-                     channels hard left, then hard right. The mic stays fixed; the original pans are \
-                     restored afterwards. This is a relative level check, not an SPL calibration.",
+                    "Keep the mic where it is. The app sends the test noise to the left, then \
+                     the right, and tells you which side is louder at that seat. It restores the \
+                     original pan afterwards. This is a relative check, not an SPL calibration.",
                 )
                 .size(10.5)
                 .color(MUTED),
@@ -203,7 +227,7 @@ impl AutoEqApp {
             ui.add_space(6.0);
             let can_check = self.identity.is_some()
                 && !self.routed_channels.is_empty()
-                && self.rta_frame.is_some()
+                && self.rta_live()
                 && !self.balance_running
                 && !self.auto_active()
                 && !self.awaiting_apply;
@@ -230,7 +254,7 @@ impl AutoEqApp {
         });
 
         ui.add_space(8.0);
-        card(ui, "Live input", |ui| {
+        card(ui, "Live signal", |ui| {
             if self.settings.measurement_source == MeasurementSource::WingNetwork {
                 ui.horizontal_wrapped(|ui| {
                     ui.label(

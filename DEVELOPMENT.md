@@ -37,7 +37,7 @@ and emergency mute while the write gate is closed.
 The storage suite was run five times in a row to confirm a fixed parallel
 temp-directory collision.
 
-The GUI was launched and all five pages (Start, Setup, Measure, Tune, History)
+The GUI was launched and all five pages (Room tune, Connect, Measure, Review, History)
 were visually inspected at 1120×720 and 1460×960 content sizes. The 1460×960 pass
 used a temporary 1680×1050 display mode and temporarily auto-hidden the Dock to
 fit the window; both were restored afterwards. Card widths, the top-bar status

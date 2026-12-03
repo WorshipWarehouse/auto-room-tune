@@ -9,12 +9,12 @@ use target_curves::TargetPoint;
 pub const X_MIN: f64 = 20.0;
 pub const X_MAX: f64 = 20_000.0;
 
-const BG: Color32 = Color32::from_rgb(13, 16, 21);
-const GRID: Color32 = Color32::from_rgb(31, 37, 46);
-const GRID_ZERO: Color32 = Color32::from_rgb(58, 67, 80);
-const TEXT: Color32 = Color32::from_rgb(158, 168, 182);
-const TITLE: Color32 = Color32::from_rgb(216, 223, 232);
-const TARGET: Color32 = Color32::from_rgb(96, 165, 250);
+const BG: Color32 = Color32::from_rgb(9, 12, 16);
+const GRID: Color32 = Color32::from_rgb(30, 38, 47);
+const GRID_ZERO: Color32 = Color32::from_rgb(62, 74, 86);
+const TEXT: Color32 = Color32::from_rgb(150, 162, 174);
+const TITLE: Color32 = Color32::from_rgb(226, 234, 241);
+const TARGET: Color32 = Color32::from_rgb(87, 166, 255);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum SeriesStyle {

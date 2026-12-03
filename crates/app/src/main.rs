@@ -44,20 +44,20 @@ use measurement_binding::MeasurementBinding;
 use mic_permission::MicPermission;
 use wing_service::{BalanceResult, OscillatorConfig, WingCommand, WingEvent, WingService};
 
-const BG: Color32 = Color32::from_rgb(10, 12, 16);
-const PANEL: Color32 = Color32::from_rgb(20, 24, 30);
-const PANEL_ALT: Color32 = Color32::from_rgb(25, 30, 38);
-const BORDER: Color32 = Color32::from_rgb(42, 49, 60);
-const TEXT: Color32 = Color32::from_rgb(206, 213, 224);
-const MUTED: Color32 = Color32::from_rgb(132, 143, 158);
-const ACCENT: Color32 = Color32::from_rgb(45, 212, 191);
-const ACCENT_DARK: Color32 = Color32::from_rgb(21, 94, 88);
-const TARGET_COLOR: Color32 = Color32::from_rgb(96, 165, 250);
-const PREDICTED_COLOR: Color32 = Color32::from_rgb(74, 222, 128);
-const MEASURED_COLOR: Color32 = Color32::from_rgb(203, 213, 225);
-const WARN: Color32 = Color32::from_rgb(251, 191, 36);
-const DANGER: Color32 = Color32::from_rgb(248, 113, 113);
-const OK: Color32 = Color32::from_rgb(74, 222, 128);
+const BG: Color32 = Color32::from_rgb(8, 10, 13);
+const PANEL: Color32 = Color32::from_rgb(15, 19, 24);
+const PANEL_ALT: Color32 = Color32::from_rgb(22, 27, 33);
+const BORDER: Color32 = Color32::from_rgb(40, 48, 58);
+const TEXT: Color32 = Color32::from_rgb(235, 240, 245);
+const MUTED: Color32 = Color32::from_rgb(138, 150, 162);
+const ACCENT: Color32 = Color32::from_rgb(0, 199, 209);
+const ACCENT_DARK: Color32 = Color32::from_rgb(0, 104, 111);
+const TARGET_COLOR: Color32 = Color32::from_rgb(87, 166, 255);
+const PREDICTED_COLOR: Color32 = Color32::from_rgb(67, 209, 125);
+const MEASURED_COLOR: Color32 = Color32::from_rgb(213, 221, 229);
+const WARN: Color32 = Color32::from_rgb(255, 176, 32);
+const DANGER: Color32 = Color32::from_rgb(255, 93, 98);
+const OK: Color32 = Color32::from_rgb(53, 208, 127);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Tab {
@@ -66,18 +66,6 @@ enum Tab {
     Measure,
     Tune,
     History,
-}
-
-impl Tab {
-    fn all() -> [(Tab, &'static str); 5] {
-        [
-            (Tab::Start, "Start"),
-            (Tab::Setup, "Setup"),
-            (Tab::Measure, "Measure"),
-            (Tab::Tune, "Tune"),
-            (Tab::History, "History"),
-        ]
-    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -125,6 +113,7 @@ enum Confirm {
 
 struct AutoEqApp {
     tab: Tab,
+    setup_step: usize,
     target_editor_open: bool,
     storage: Option<Storage>,
     settings: AppSettings,
@@ -339,6 +328,7 @@ impl AutoEqApp {
         };
         let mut app = Self {
             tab: Tab::Start,
+            setup_step: 0,
             target_editor_open: false,
             storage,
             settings,
@@ -571,12 +561,30 @@ impl AutoEqApp {
         self.settings.measurement_source == MeasurementSource::WingNetwork
     }
 
+    fn use_wireless_rta(&mut self) {
+        self.settings.measurement_source = MeasurementSource::WingNetwork;
+        self.persist_settings();
+        if self.identity.is_some() {
+            self.wing
+                .send(WingCommand::SetRtaChannel(self.settings.mic_channel));
+        }
+        self.ok("Wireless WING RTA selected.");
+    }
+
     fn input_ready(&self) -> bool {
         if self.wants_rta() {
-            self.identity.is_some() && self.rta_last_seen.is_some()
+            self.identity.is_some() && self.rta_live()
         } else {
             self.audio_status.running
         }
+    }
+
+    fn rta_live(&self) -> bool {
+        self.rta_frame.is_some()
+            && self
+                .rta_last_seen
+                .map(|seen| seen.elapsed() < Duration::from_secs(1))
+                .unwrap_or(false)
     }
 
     fn restore_rta_after_measurement(&mut self) {
@@ -1889,7 +1897,7 @@ impl eframe::App for AutoEqApp {
                     .frame(
                         egui::Frame::new()
                             .fill(PANEL)
-                            .inner_margin(egui::Margin::symmetric(16, 8))
+                            .inner_margin(egui::Margin::symmetric(18, 10))
                             .stroke(egui::Stroke::new(1.0, BORDER)),
                     )
                     .show(ui, |ui| self.top_bar(ui));
@@ -1897,12 +1905,12 @@ impl eframe::App for AutoEqApp {
                     .frame(
                         egui::Frame::new()
                             .fill(PANEL)
-                            .inner_margin(egui::Margin::symmetric(16, 5)),
+                            .inner_margin(egui::Margin::symmetric(18, 5)),
                     )
                     .show(ui, |ui| self.status_bar(ui));
                 egui::Panel::left("app_nav")
                     .resizable(false)
-                    .exact_size(184.0)
+                    .exact_size(208.0)
                     .frame(
                         egui::Frame::new()
                             .fill(PANEL)
@@ -1913,17 +1921,27 @@ impl eframe::App for AutoEqApp {
                     .frame(
                         egui::Frame::new()
                             .fill(BG)
-                            .inner_margin(egui::Margin::symmetric(20, 14)),
+                            .inner_margin(egui::Margin::symmetric(24, 18)),
                     )
                     .show(ui, |ui| {
                         egui::ScrollArea::vertical()
                             .auto_shrink([false, false])
-                            .show(ui, |ui| match self.tab {
-                                Tab::Start => self.ui_start(ui),
-                                Tab::Setup => self.ui_setup(ui),
-                                Tab::Measure => self.ui_measure(ui),
-                                Tab::Tune => self.ui_tune(ui),
-                                Tab::History => self.ui_history(ui),
+                            .show(ui, |ui| {
+                                let available = ui.available_width();
+                                let content_width = available.min(1080.0);
+                                ui.horizontal_top(|ui| {
+                                    ui.add_space((available - content_width) * 0.5);
+                                    ui.vertical(|ui| {
+                                        ui.set_width(content_width);
+                                        match self.tab {
+                                            Tab::Start => self.ui_start(ui),
+                                            Tab::Setup => self.ui_setup(ui),
+                                            Tab::Measure => self.ui_measure(ui),
+                                            Tab::Tune => self.ui_tune(ui),
+                                            Tab::History => self.ui_history(ui),
+                                        }
+                                    });
+                                });
                             });
                     });
             });

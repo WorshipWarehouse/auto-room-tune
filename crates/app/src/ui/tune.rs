@@ -5,34 +5,148 @@ use egui::*;
 
 impl AutoEqApp {
     pub(crate) fn ui_tune(&mut self, ui: &mut egui::Ui) {
-        page_title(
+        page_header(
             ui,
-            "Tune",
-            "Compare the measured room with the goal, then generate a safe correction.",
+            "Step 3 · review the result",
+            "Review & apply",
+            "See what the app measured and what it will change. Nothing goes to the console until you confirm it.",
         );
 
+        if let Some(tab) = workflow_rail(
+            ui,
+            Some(Tab::Tune),
+            self.identity.is_some(),
+            self.measurement_usable,
+            self.last_receipt.is_some(),
+        ) {
+            self.tab = tab;
+        }
+        ui.add_space(12.0);
+
         let Some(measurement) = self.measurement.clone() else {
-            card(ui, "No measurement yet", |ui| {
+            highlight_card(ui, |ui| {
+                ui.label(
+                    RichText::new("NOTHING TO REVIEW YET")
+                        .size(9.0)
+                        .strong()
+                        .color(WARN),
+                );
+                ui.add_space(2.0);
+                ui.label(
+                    RichText::new("Let the app tune the room first")
+                        .size(21.0)
+                        .strong()
+                        .color(TEXT),
+                );
                 ui.label(
                     RichText::new(
-                        "Measure the room first. The app compares it with Flat or a saved goal and \
-                         builds a constrained 31-band correction.",
+                        "The automatic tune listens wirelessly through the WING, builds the \
+                         correction, applies it with a snapshot, and verifies the result. After \
+                         that, this page shows exactly what changed.",
                     )
-                    .size(11.5)
-                    .color(TEXT),
+                    .size(11.0)
+                    .color(MUTED),
                 );
-                ui.add_space(8.0);
+                ui.add_space(10.0);
                 ui.horizontal(|ui| {
-                    if ui.add(accent_button("Go to Measure")).clicked() {
+                    if self.can_auto_tune() {
+                        if ui.add(accent_button("Start automatic tune")).clicked() {
+                            self.confirm = Some(Confirm::AutoTune);
+                        }
+                    } else if ui.add(accent_button("Finish setup")).clicked() {
+                        self.setup_step = 2;
+                        self.tab = Tab::Setup;
+                    }
+                    if ui.add(secondary_button("Go to measure")).clicked() {
                         self.tab = Tab::Measure;
                     }
-                    if ui.button("Open setup").clicked() {
+                    if ui.add(secondary_button("Open setup")).clicked() {
                         self.tab = Tab::Setup;
                     }
                 });
+                if !self.wants_rta() {
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(
+                                "Automatic tune needs the WING network RTA. USB audio is only \
+                                 for a manual measurement.",
+                            )
+                            .size(10.0)
+                            .color(WARN),
+                        );
+                        if ui.add(secondary_button("Use wireless RTA")).clicked() {
+                            self.use_wireless_rta();
+                        }
+                    });
+                }
             });
             return;
         };
+
+        if self.last_receipt.is_some() {
+            highlight_card(ui, |ui| {
+                ui.label(
+                    RichText::new("● APPLIED & VERIFIED")
+                        .size(9.0)
+                        .strong()
+                        .color(OK),
+                );
+                ui.add_space(2.0);
+                ui.label(
+                    RichText::new("The room correction is live")
+                        .size(20.0)
+                        .strong()
+                        .color(TEXT),
+                );
+                ui.label(
+                    RichText::new(
+                        "Every band was read back from the WING after the write. Measure again \
+                         from the same seat to confirm the result with fresh pink noise.",
+                    )
+                    .size(11.0)
+                    .color(MUTED),
+                );
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if ui.add(accent_button("Measure again")).clicked() {
+                        self.tab = Tab::Measure;
+                    }
+                    if ui
+                        .add_enabled(
+                            self.can_auto_tune(),
+                            secondary_button("Run automatic tune again"),
+                        )
+                        .clicked()
+                    {
+                        self.confirm = Some(Confirm::AutoTune);
+                    }
+                    if !self.can_auto_tune() {
+                        ui.label(
+                            RichText::new("Finish setup or reconnect the WING to run again.")
+                                .size(9.5)
+                                .color(MUTED),
+                        );
+                    }
+                });
+                if !self.wants_rta() {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(
+                                "Automatic tune needs the WING network RTA; switch back in \
+                                 Connect.",
+                            )
+                            .size(9.5)
+                            .color(WARN),
+                        );
+                        if ui.add(secondary_button("Use wireless RTA")).clicked() {
+                            self.use_wireless_rta();
+                        }
+                    });
+                }
+            });
+            ui.add_space(10.0);
+        }
 
         let goal = self.goal_label();
         let measured: Vec<(f64, f64)> = measurement

@@ -5,11 +5,48 @@ use egui::*;
 
 impl AutoEqApp {
     pub(crate) fn ui_history(&mut self, ui: &mut egui::Ui) {
-        page_title(
+        page_header(
             ui,
+            "Library · this Mac",
             "History",
-            "Measurements, GEQ snapshots and corrections, stored on this Mac.",
+            "Every measurement, correction and GEQ snapshot is kept here so you can undo or compare a service later.",
         );
+
+        if self.last_receipt.is_none()
+            && self.measurements.is_empty()
+            && self.snapshots.is_empty()
+            && self.results.is_empty()
+        {
+            highlight_card(ui, |ui| {
+                ui.label(
+                    RichText::new("NO SESSIONS YET")
+                        .size(9.0)
+                        .strong()
+                        .color(MUTED),
+                );
+                ui.add_space(2.0);
+                ui.label(
+                    RichText::new("Your tuning history starts with the first room")
+                        .size(20.0)
+                        .strong()
+                        .color(TEXT),
+                );
+                ui.label(
+                    RichText::new(
+                        "Each automatic tune saves its measurement, the correction it applied, \
+                         and a snapshot of the GEQ from before the write. That is what makes a \
+                         later undo or a comparison possible.",
+                    )
+                    .size(11.0)
+                    .color(MUTED),
+                );
+                ui.add_space(10.0);
+                if ui.add(accent_button("Open room tune")).clicked() {
+                    self.tab = Tab::Start;
+                }
+            });
+            return;
+        }
 
         if let Some(receipt) = self.last_receipt.clone() {
             highlight_card(ui, |ui| {
@@ -41,7 +78,11 @@ impl AutoEqApp {
 
         card(ui, "Measurements", |ui| {
             if self.measurements.is_empty() {
-                ui.label(RichText::new("No saved measurements.").color(MUTED));
+                ui.label(
+                    RichText::new("No saved measurements yet. A room tune will appear here.")
+                        .size(11.0)
+                        .color(MUTED),
+                );
             }
             for record in self.measurements.clone() {
                 ui.horizontal(|ui| {
@@ -86,7 +127,13 @@ impl AutoEqApp {
         ui.add_space(8.0);
         card(ui, "GEQ snapshots", |ui| {
             if self.snapshots.is_empty() {
-                ui.label(RichText::new("No snapshots yet.").color(MUTED));
+                ui.label(
+                    RichText::new(
+                        "No snapshots yet. One is saved automatically before every write.",
+                    )
+                    .size(11.0)
+                    .color(MUTED),
+                );
             }
             for snapshot in self.snapshots.clone() {
                 ui.horizontal(|ui| {
@@ -124,7 +171,13 @@ impl AutoEqApp {
         ui.add_space(8.0);
         card(ui, "Corrections", |ui| {
             if self.results.is_empty() {
-                ui.label(RichText::new("No corrections generated yet.").color(MUTED));
+                ui.label(
+                    RichText::new(
+                        "No corrections yet. The automatic tune will list each pass here.",
+                    )
+                    .size(11.0)
+                    .color(MUTED),
+                );
             }
             for record in self.results.clone() {
                 ui.horizontal(|ui| {

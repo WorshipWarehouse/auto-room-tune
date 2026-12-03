@@ -101,7 +101,7 @@ impl AutoEqApp {
     pub(crate) fn can_auto_tune(&self) -> bool {
         self.can_measure()
             && self.target.validate().is_ok()
-            && self.rta_frame.is_some()
+            && self.rta_live()
             && !self.balance_running
             && !self.awaiting_apply
             && !self
@@ -129,6 +129,11 @@ impl AutoEqApp {
         let run_id = self.next_auto_id;
         self.next_auto_id = self.next_auto_id.wrapping_add(1).max(1);
         self.late_prepare_restore = None;
+        // Every entry point funnels to the room-tune surface, where the live
+        // phase, pass count and Stop button are visible. Starting from Review
+        // must not leave the volunteer staring at a stale page while the
+        // console is being changed.
+        self.tab = Tab::Start;
         self.auto_run = Some(AutoRun::new(run_id, self.settings.auto_passes));
         self.proposal = None;
         self.proposal_expected = None;

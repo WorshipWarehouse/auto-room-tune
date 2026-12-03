@@ -126,44 +126,58 @@ allows it. The release workflow in
 artifact when the repository signing secrets are configured, with an explicit
 ad-hoc fallback for local development.
 
+## Guided workflow
+
+![WING AutoEQ start screen](docs/screenshots/start-1120.png)
+
+Start leads with the hands-free automatic tune and three live status tiles. Setup
+is a three-step console / mic / target wizard; advanced test-noise, routing and
+measurement controls stay collapsed until they are needed.
+
+![WING AutoEQ setup target step](docs/screenshots/setup-target-1120.png)
+
 ## First run and setup
 
 1. Put `WING AutoEQ.app` in `/Applications` and open it. If Gatekeeper blocks a
    downloaded copy, use right-click → Open; a Developer ID + notarized release
    does not require that workaround.
-2. **Start** shows the next step and a four-step progress list. Open **Setup**
-   and connect the WING by IP address or discovery; the session starts read-only.
-3. In **Setup → Measurement microphone**, leave **WING network · wireless**
+2. **Room tune** opens with a three-step console rail and one automatic action.
+   Open **Connect** and use its **1 Console / 2 Mic / 3 Target** sub-steps to
+   connect the WING by IP address or discovery. Writes stay gated until you
+   confirm a GEQ change.
+3. In **Connect → Point the app at the room mic**, leave **WING network · wireless**
    selected and choose the WING input channel that carries the mic. The app
    points the console RTA at that input only during a measurement. No USB cable
    or macOS microphone permission is needed. **USB audio** remains available as
    a fallback; it exposes the usual permission and device diagnostics.
-4. Still in **Setup**, choose the EQ destination, insert point and GEQ FX slot,
+4. Still in **Connect**, choose the EQ destination, insert point and GEQ FX slot,
    then read the GEQ. Choose **Flat response** or a saved target curve as the
    goal. Use **Edit target…** only if you want to change a curve.
 
 ## Using it
 
-1. Open **Setup**, scan or enter the WING's IP address, and connect. Keep
+1. Open **Connect**, scan or enter the WING's IP address, and connect. Keep
    **WING network · wireless** selected and choose the mic's WING input channel.
    The app starts the RTA stream when the console connects. Add a calibration CSV
    under **Calibration (optional)** if the microphone has one.
 2. Choose the EQ destination, insert point and GEQ FX slot and read the GEQ.
    Choose Flat response or a saved target curve as the goal. The oscillator
-   controls live under **Advanced**; the guided and automatic paths set them up
-   for you.
-3. For a hands-off run, open **Start → Automatic room tune** and press **Start
-   automatic tune**. One confirmation arms it; it then sets mic gain and pink-noise
+   controls live under **Test noise & measurement (advanced)**; the guided and
+   automatic paths set them up for you.
+3. For a hands-off run, open **Room tune** and press **Start automatic tune**.
+   One confirmation arms it; it then sets mic gain and pink-noise
    level, measures, solves, snapshots and applies the GEQ, re-measures to verify,
    and repeats up to the chosen number of passes. It stops early when the response
    is within 1 dB RMS of the goal or stops improving, restores the RTA and
    oscillator, and posts a macOS notification. You can leave the room.
-4. For a manual run, open **Measure** and click **Start measurement**. The app
-   verifies the insert, reads the GEQ, checks that the WING oscillator feeds a
+4. **Measure** also carries the advanced single measurement and the left/right
+   speaker check. For a manual run, open **Measure → Manual measurement** and
+   click **Start measurement**. The app verifies the insert, reads the GEQ,
+   checks that the WING oscillator feeds a
    console channel, asks for confirmation, unmutes the oscillator and waits for a
    clean signal. The measurement is bound to that FX slot, destination and insert
    point.
-5. Review the measured/goal/predicted graph in **Tune** and generate a
+5. Review the measured/goal/predicted graph in **Review** and generate a
    correction. Inspect the bar strip, warnings and optional per-band detail.
 6. Apply with confirmation. A snapshot is saved before the first write; the GEQ
    is re-read immediately before writing, only changed bands are written, and all

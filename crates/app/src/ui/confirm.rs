@@ -67,7 +67,7 @@ impl AutoEqApp {
                     );
                     ui.add_space(6.0);
                     checklist(ui, "WING connected", self.identity.is_some());
-                    checklist(ui, "WING RTA streaming", self.rta_frame.is_some());
+                    checklist(ui, "WING RTA streaming", self.rta_live());
                     checklist(ui, "Destination selected", self.destination.is_some());
                     checklist(ui, "31-band GEQ read", self.geq_current.is_some());
                     checklist(ui, "Goal valid", self.target.validate().is_ok());
