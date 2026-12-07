@@ -29,8 +29,8 @@ mod tests;
 use std::collections::HashMap;
 
 use geq::{
-    band_label, quantize_gain, GeqState, GeqType, BAND_COUNT, BAND_PARAMS, GAIN_STEP_DB,
-    MAX_GAIN_DB, MIN_GAIN_DB,
+    band_label, quantize_gain, quantize_gain_for, GeqState, GeqType, BAND_COUNT, BAND_PARAMS,
+    GAIN_STEP_DB, MAX_GAIN_DB, MIN_GAIN_DB, PIA_BAND_COUNT, PIA_BAND_INDICES, PIA_BAND_PARAMS,
 };
 use serde::{Deserialize, Serialize};
 
@@ -67,6 +67,8 @@ pub enum WingError {
     },
     #[error("FX{slot} is not a WING 31-band GEQ ({reason})")]
     GeqUnavailable { slot: u8, reason: String },
+    #[error("{destination} built-in EQ is not an enabled PIA 560 ({reason})")]
+    PiaUnavailable { destination: String, reason: String },
     #[error("changing a GEQ between STD and TRUE CURVE is not part of AutoEQ")]
     KindChangeUnsupported,
     #[error("the GEQ changed on the console after it was read; read it again")]
@@ -262,6 +264,16 @@ struct GeqNodes {
     band_ids: [i32; BAND_COUNT],
     type_id: i32,
     trim_id: Option<i32>,
+    trim_range: Option<(f64, f64)>,
+}
+
+#[derive(Clone, Debug)]
+struct PiaNodes {
+    mdl_id: i32,
+    on_id: i32,
+    mix_id: i32,
+    gain_id: i32,
+    band_ids: [i32; PIA_BAND_COUNT],
 }
 
 pub struct WingController<T: WingTransport> {
@@ -270,6 +282,7 @@ pub struct WingController<T: WingTransport> {
     identity: Option<ConsoleIdentity>,
     inventory: Option<Vec<StripInfo>>,
     geq_nodes: HashMap<u8, GeqNodes>,
+    pia_nodes: HashMap<Destination, PiaNodes>,
 }
 
 impl<T: WingTransport> WingController<T> {
@@ -280,6 +293,7 @@ impl<T: WingTransport> WingController<T> {
             identity: None,
             inventory: None,
             geq_nodes: HashMap::new(),
+            pia_nodes: HashMap::new(),
         }
     }
 
@@ -304,6 +318,7 @@ impl<T: WingTransport> WingController<T> {
         self.writes_enabled = false;
         self.inventory = None;
         self.geq_nodes.clear();
+        self.pia_nodes.clear();
         let name = self
             .read_string("/$syscfg/consolename")
             .unwrap_or_else(|_| "WING".into());
@@ -338,6 +353,7 @@ impl<T: WingTransport> WingController<T> {
         self.identity = None;
         self.inventory = None;
         self.geq_nodes.clear();
+        self.pia_nodes.clear();
         self.writes_enabled = false;
     }
 
@@ -481,6 +497,168 @@ impl<T: WingTransport> WingController<T> {
 
     // ----------------------------------------------------------- GEQ access
 
+    fn pia_eq_path(dest: Destination) -> String {
+        format!("{}/eq", dest.prefix_path())
+    }
+
+    fn ensure_pia_destination(dest: Destination) -> Result<(), WingError> {
+        if matches!(
+            dest.kind,
+            StripKind::Bus | StripKind::Main | StripKind::Matrix
+        ) {
+            Ok(())
+        } else {
+            Err(WingError::PiaUnavailable {
+                destination: dest.to_string(),
+                reason: "the PIA 560 is available only on bus, matrix and main strips".into(),
+            })
+        }
+    }
+
+    fn pia_nodes(&mut self, dest: Destination) -> Result<PiaNodes, WingError> {
+        if let Some(nodes) = self.pia_nodes.get(&dest) {
+            return Ok(nodes.clone());
+        }
+        Self::ensure_pia_destination(dest)?;
+        let eq_path = Self::pia_eq_path(dest);
+        let eq_id = self
+            .transport
+            .node_id(&eq_path)
+            .ok_or_else(|| WingError::UnknownPath(eq_path.clone()))?;
+        let children = self.transport.read_children(eq_id)?;
+        let find = |name: &str| {
+            children
+                .iter()
+                .find(|d| d.name.eq_ignore_ascii_case(name))
+                .map(|d| d.id)
+        };
+        let mdl_id = children
+            .iter()
+            .find(|d| d.name.eq_ignore_ascii_case("mdl"))
+            .map(|d| d.id)
+            .ok_or_else(|| WingError::PiaUnavailable {
+                destination: dest.to_string(),
+                reason: "the built-in EQ has no model parameter".into(),
+            })?;
+        let on_id = find("on").ok_or_else(|| WingError::PiaUnavailable {
+            destination: dest.to_string(),
+            reason: "the built-in EQ has no on switch".into(),
+        })?;
+        let mix_id = find("mix").ok_or_else(|| WingError::PiaUnavailable {
+            destination: dest.to_string(),
+            reason: "the built-in EQ has no mix parameter".into(),
+        })?;
+        let gain_id = find("gain").ok_or_else(|| WingError::PiaUnavailable {
+            destination: dest.to_string(),
+            reason: "the PIA 560 has no output gain".into(),
+        })?;
+        let mut band_ids = [0i32; PIA_BAND_COUNT];
+        let mut missing = Vec::new();
+        for (i, param) in PIA_BAND_PARAMS.iter().enumerate() {
+            match find(param) {
+                Some(id) => band_ids[i] = id,
+                None => missing.push((*param).to_string()),
+            }
+        }
+        if !missing.is_empty() {
+            return Err(WingError::PiaUnavailable {
+                destination: dest.to_string(),
+                reason: format!(
+                    "the loaded EQ is not PIA 560 (missing {})",
+                    missing.join(", ")
+                ),
+            });
+        }
+        let nodes = PiaNodes {
+            mdl_id,
+            on_id,
+            mix_id,
+            gain_id,
+            band_ids,
+        };
+        self.pia_nodes.insert(dest, nodes.clone());
+        Ok(nodes)
+    }
+
+    fn verify_pia(&mut self, dest: Destination) -> Result<PiaNodes, WingError> {
+        let nodes = self.pia_nodes(dest)?;
+        let model = self.transport.read_value(nodes.mdl_id)?.display();
+        if !model.eq_ignore_ascii_case("PIA") {
+            return Err(WingError::PiaUnavailable {
+                destination: dest.to_string(),
+                reason: format!("model is {model:?}"),
+            });
+        }
+        if self
+            .transport
+            .read_value(nodes.on_id)?
+            .as_i32()
+            .unwrap_or(0)
+            == 0
+        {
+            return Err(WingError::PiaUnavailable {
+                destination: dest.to_string(),
+                reason: "the built-in EQ is bypassed".into(),
+            });
+        }
+        let mix = self
+            .transport
+            .read_value(nodes.mix_id)?
+            .as_f64()
+            .unwrap_or(100.0);
+        if (mix - 100.0).abs() > 1.0 {
+            return Err(WingError::PiaUnavailable {
+                destination: dest.to_string(),
+                reason: format!("mix is {mix:.0}%; set it to 100%"),
+            });
+        }
+        Ok(nodes)
+    }
+
+    pub fn read_geq_at(
+        &mut self,
+        slot: u8,
+        destination: Destination,
+    ) -> Result<GeqState, WingError> {
+        if slot == 0 {
+            self.read_pia(destination)
+        } else {
+            self.read_geq(slot)
+        }
+    }
+
+    pub fn read_pia(&mut self, destination: Destination) -> Result<GeqState, WingError> {
+        match self.read_pia_once(destination) {
+            Ok(state) => Ok(state),
+            Err(WingError::UnknownPath(_)) | Err(WingError::NotFound) => {
+                self.pia_nodes.remove(&destination);
+                self.read_pia_once(destination)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    fn read_pia_once(&mut self, destination: Destination) -> Result<GeqState, WingError> {
+        let nodes = self.verify_pia(destination)?;
+        let mut gains = [0.0; BAND_COUNT];
+        for (band, &index) in PIA_BAND_INDICES.iter().enumerate() {
+            let raw = self
+                .transport
+                .read_value(nodes.band_ids[band])?
+                .as_f64()
+                .ok_or_else(|| WingError::InvalidValue("PIA band is not numeric".into()))?;
+            gains[index] = quantize_gain_for(raw, GeqType::Pia560);
+        }
+        let trim = self
+            .transport
+            .read_value(nodes.gain_id)?
+            .as_f64()
+            .unwrap_or(0.0);
+        let mut state = GeqState::from_gains(gains, GeqType::Pia560);
+        state.trim_db = quantize_gain_for(trim, GeqType::Pia560);
+        Ok(state)
+    }
+
     pub fn list_geq_slots(&mut self) -> Result<Vec<GeqSlot>, WingError> {
         let mut slots = Vec::new();
         for slot in 1..=FX_SLOT_COUNT {
@@ -561,14 +739,19 @@ impl<T: WingTransport> WingController<T> {
                 slot,
                 reason: "no GEQ type parameter".into(),
             })?;
-        let trim_id = nodes
+        let trim = nodes
             .iter()
-            .find(|d| d.kind == NodeKind::Float && d.name.eq_ignore_ascii_case("trim"))
-            .map(|d| d.id);
+            .find(|d| d.kind == NodeKind::Float && d.name.eq_ignore_ascii_case("trim"));
+        let trim_id = trim.map(|d| d.id);
+        let trim_range = trim.and_then(|d| match (d.min, d.max) {
+            (Some(min), Some(max)) if min < max => Some((min, max)),
+            _ => None,
+        });
         let result = GeqNodes {
             band_ids,
             type_id,
             trim_id,
+            trim_range,
         };
         self.geq_nodes.insert(slot, result.clone());
         Ok(result)
@@ -620,6 +803,14 @@ impl<T: WingTransport> WingController<T> {
         point: InsertPoint,
         slot: u8,
     ) -> Result<InsertInfo, WingError> {
+        if slot == 0 {
+            self.verify_pia(dest)?;
+            return Ok(InsertInfo {
+                fx: None,
+                on: true,
+                mode: Some("PIA 560".into()),
+            });
+        }
         let info = self.read_insert(&dest, point)?;
         if info.fx != Some(slot) {
             return Err(WingError::InsertNotAssigned {
@@ -667,6 +858,30 @@ impl<T: WingTransport> WingController<T> {
         self.write_geq_if_current(slot, expected, snapshot, dest, point)
     }
 
+    /// Change only the GEQ's output trim. Bands and type must still match the
+    /// reviewed state, and the complete effect is re-read and verified after
+    /// the write. Used by the stereo level-match workflow.
+    pub fn set_geq_trim_verified(
+        &mut self,
+        slot: u8,
+        expected: &GeqState,
+        trim_db: f64,
+        dest: Destination,
+        point: InsertPoint,
+    ) -> Result<GeqWriteReceipt, WingError> {
+        if !trim_db.is_finite() {
+            return Err(WingError::InvalidValue("GEQ trim is not finite".into()));
+        }
+        if slot == 0 {
+            let mut proposed = expected.clone();
+            proposed.trim_db = trim_db;
+            return self.write_pia_if_current(dest, expected, &proposed);
+        }
+        let mut proposed = expected.clone();
+        proposed.trim_db = trim_db;
+        self.write_geq_if_current(slot, expected, &proposed, dest, point)
+    }
+
     /// Apply a GEQ against whatever is currently on the console. Used only by
     /// explicit restore paths/tests that do not have a reviewed expected state;
     /// normal AutoEQ apply goes through [`Self::apply_geq_verified`].
@@ -707,6 +922,9 @@ impl<T: WingTransport> WingController<T> {
         dest: Destination,
         point: InsertPoint,
     ) -> Result<GeqWriteReceipt, WingError> {
+        if slot == 0 {
+            return self.write_pia_if_current(dest, expected, proposed);
+        }
         if !self.writes_enabled {
             return Err(WingError::WritesDisabled);
         }
@@ -716,6 +934,171 @@ impl<T: WingTransport> WingController<T> {
             return Err(WingError::StateChanged);
         }
         self.write_geq_from(slot, before, proposed, dest, point)
+    }
+
+    fn write_pia_if_current(
+        &mut self,
+        dest: Destination,
+        expected: &GeqState,
+        proposed: &GeqState,
+    ) -> Result<GeqWriteReceipt, WingError> {
+        if !self.writes_enabled {
+            return Err(WingError::WritesDisabled);
+        }
+        if expected.kind != GeqType::Pia560 || proposed.kind != GeqType::Pia560 {
+            return Err(WingError::KindChangeUnsupported);
+        }
+        self.verify_pia(dest)?;
+        let before = self.read_pia(dest)?;
+        if !before.approx_eq(expected, 0.06) {
+            return Err(WingError::StateChanged);
+        }
+        self.write_pia_from(dest, before, proposed)
+    }
+
+    fn write_pia_from(
+        &mut self,
+        dest: Destination,
+        before: GeqState,
+        proposed: &GeqState,
+    ) -> Result<GeqWriteReceipt, WingError> {
+        let nodes = self.verify_pia(dest)?;
+        let mut written = Vec::new();
+        for (band, &index) in PIA_BAND_INDICES.iter().enumerate() {
+            let target = quantize_gain_for(proposed.gains_db[index], GeqType::Pia560);
+            if (target - before.gains_db[index]).abs() < 0.05 {
+                continue;
+            }
+            match self.write_float_verified(
+                nodes.band_ids[band],
+                target,
+                0.06,
+                &format!("PIA 560 {}", PIA_BAND_PARAMS[band]),
+            ) {
+                Ok(()) => written.push(index),
+                Err(e) => {
+                    let mut restore = written.clone();
+                    restore.push(index);
+                    let rollback = self.rollback_pia_summary(&nodes, &before, &restore, false);
+                    return Err(WingError::WriteFailed {
+                        parameter: format!("PIA 560 {} on {dest}", PIA_BAND_PARAMS[band]),
+                        message: e.to_string(),
+                        rollback,
+                    });
+                }
+            }
+        }
+
+        let trim = quantize_gain_for(proposed.trim_db, GeqType::Pia560);
+        let trim_changing = (trim - before.trim_db).abs() >= 0.05;
+        if trim_changing {
+            if let Err(e) = self.write_float_verified(nodes.gain_id, trim, 0.06, "PIA 560 gain") {
+                let rollback = self.rollback_pia_summary(&nodes, &before, &written, true);
+                return Err(WingError::WriteFailed {
+                    parameter: format!("PIA 560 gain on {dest}"),
+                    message: e.to_string(),
+                    rollback,
+                });
+            }
+        }
+
+        let after = match self.read_pia(dest) {
+            Ok(after) => after,
+            Err(e) => {
+                let rollback = self.rollback_pia_summary(&nodes, &before, &written, trim_changing);
+                return Err(WingError::WriteFailed {
+                    parameter: format!("PIA 560 read-back on {dest}"),
+                    message: e.to_string(),
+                    rollback,
+                });
+            }
+        };
+        let mut wanted = before.clone();
+        for &index in &written {
+            wanted.gains_db[index] = quantize_gain_for(proposed.gains_db[index], GeqType::Pia560);
+        }
+        if trim_changing {
+            wanted.trim_db = trim;
+        }
+        let mismatch = PIA_BAND_INDICES.iter().find_map(|&index| {
+            (!after.gains_db[index].is_finite()
+                || (after.gains_db[index] - wanted.gains_db[index]).abs() > 0.06)
+                .then(|| {
+                    (
+                        format!("PIA 560 {} on {dest}", band_label(index)),
+                        format!(
+                            "read-back is {:.2} dB, wanted {:.2} dB",
+                            after.gains_db[index], wanted.gains_db[index]
+                        ),
+                    )
+                })
+        });
+        let mismatch = mismatch.or_else(|| {
+            ((after.trim_db - wanted.trim_db).abs() > 0.06).then(|| {
+                (
+                    format!("PIA 560 gain on {dest}"),
+                    format!(
+                        "read-back is {:.2} dB, wanted {:.2} dB",
+                        after.trim_db, wanted.trim_db
+                    ),
+                )
+            })
+        });
+        if let Some((parameter, message)) = mismatch {
+            let rollback = self.rollback_pia_summary(&nodes, &before, &written, trim_changing);
+            return Err(WingError::WriteFailed {
+                parameter,
+                message,
+                rollback,
+            });
+        }
+        Ok(GeqWriteReceipt {
+            slot: 0,
+            before,
+            after,
+            bands_written: written,
+            destination: dest,
+            point: InsertPoint::Post,
+        })
+    }
+
+    fn rollback_pia_summary(
+        &mut self,
+        nodes: &PiaNodes,
+        before: &GeqState,
+        written: &[usize],
+        restore_trim: bool,
+    ) -> String {
+        let mut failures = Vec::new();
+        for &index in written {
+            let Some(band) = PIA_BAND_INDICES.iter().position(|&i| i == index) else {
+                continue;
+            };
+            if let Err(e) = self.write_float_verified(
+                nodes.band_ids[band],
+                before.gains_db[index],
+                0.06,
+                &format!("rollback PIA 560 {}", PIA_BAND_PARAMS[band]),
+            ) {
+                failures.push(format!("{}: {e}", PIA_BAND_PARAMS[band]));
+            }
+        }
+        if restore_trim {
+            if let Err(e) = self.write_float_verified(
+                nodes.gain_id,
+                before.trim_db,
+                0.06,
+                "rollback PIA 560 gain",
+            ) {
+                failures.push(e.to_string());
+            }
+        }
+        if failures.is_empty() {
+            "restored the PIA 560 bands and gain written by this operation; verify the console"
+                .to_string()
+        } else {
+            format!("FAILED: {}", failures.join("; "))
+        }
     }
 
     fn write_geq_from(
@@ -729,7 +1112,19 @@ impl<T: WingTransport> WingController<T> {
         if before.kind != proposed.kind {
             return Err(WingError::KindChangeUnsupported);
         }
+        if !proposed.trim_db.is_finite() {
+            return Err(WingError::InvalidValue("GEQ trim is not finite".into()));
+        }
         let nodes = self.geq_nodes(slot)?;
+        let trim_changing = (proposed.trim_db - before.trim_db).abs() >= GAIN_STEP_DB / 2.0;
+        if trim_changing && nodes.trim_id.is_none() {
+            return Err(WingError::GeqUnavailable {
+                slot,
+                reason: "the loaded GEQ does not expose a trim parameter".into(),
+            });
+        }
+        let trim_target = trim_changing.then(|| quantize_trim(proposed.trim_db, nodes.trim_range));
+        let mut trim_written = false;
         let mut written = Vec::new();
         for i in 0..BAND_COUNT {
             let target = quantize_gain(proposed.gains_db[i]);
@@ -748,9 +1143,25 @@ impl<T: WingTransport> WingController<T> {
                     // read-back disagreed, so restore it as well.
                     let mut restore = written.clone();
                     restore.push(i);
-                    let rollback = self.rollback_summary(&nodes, &before, &restore);
+                    let rollback = self.rollback_summary(&nodes, &before, &restore, trim_written);
                     return Err(WingError::WriteFailed {
                         parameter: format!("GEQ {} on FX{slot}", band_label(i)),
+                        message: e.to_string(),
+                        rollback,
+                    });
+                }
+            }
+        }
+
+        if let (Some(trim_id), Some(trim)) = (nodes.trim_id, trim_target) {
+            match self.write_float_verified(trim_id, trim, 0.11, &format!("GEQ trim on FX{slot}")) {
+                Ok(()) => trim_written = true,
+                Err(e) => {
+                    // The trim may have partially taken before read-back
+                    // disagreed, so restore it along with the bands.
+                    let rollback = self.rollback_summary(&nodes, &before, &written, true);
+                    return Err(WingError::WriteFailed {
+                        parameter: format!("GEQ trim on FX{slot}"),
                         message: e.to_string(),
                         rollback,
                     });
@@ -761,7 +1172,7 @@ impl<T: WingTransport> WingController<T> {
         let after = match self.read_geq(slot) {
             Ok(after) => after,
             Err(e) => {
-                let rollback = self.rollback_summary(&nodes, &before, &written);
+                let rollback = self.rollback_summary(&nodes, &before, &written, trim_written);
                 return Err(WingError::WriteFailed {
                     parameter: format!("GEQ read-back on FX{slot}"),
                     message: e.to_string(),
@@ -775,6 +1186,9 @@ impl<T: WingTransport> WingController<T> {
         let mut wanted = before.clone();
         for &i in &written {
             wanted.gains_db[i] = quantize_gain(proposed.gains_db[i]);
+        }
+        if let Some(trim) = trim_target {
+            wanted.trim_db = trim;
         }
         let mismatch = if after.kind != wanted.kind {
             Some((
@@ -808,7 +1222,7 @@ impl<T: WingTransport> WingController<T> {
                 })
         };
         if let Some((parameter, message)) = mismatch {
-            let rollback = self.rollback_summary(&nodes, &before, &written);
+            let rollback = self.rollback_summary(&nodes, &before, &written, trim_written);
             return Err(WingError::WriteFailed {
                 parameter,
                 message,
@@ -831,12 +1245,25 @@ impl<T: WingTransport> WingController<T> {
         nodes: &GeqNodes,
         before: &GeqState,
         written: &[usize],
+        restore_trim: bool,
     ) -> String {
-        match self.rollback_bands(nodes, before, written) {
-            Ok(()) => {
-                "restored the bands written by this operation; verify the console".to_string()
+        let mut failures = Vec::new();
+        if let Err(e) = self.rollback_bands(nodes, before, written) {
+            failures.push(e.to_string());
+        }
+        if restore_trim {
+            if let Some(trim_id) = nodes.trim_id {
+                if let Err(e) =
+                    self.write_float_verified(trim_id, before.trim_db, 0.11, "rollback GEQ trim")
+                {
+                    failures.push(e.to_string());
+                }
             }
-            Err(e) => format!("FAILED: {e}"),
+        }
+        if failures.is_empty() {
+            "restored the bands and trim written by this operation; verify the console".to_string()
+        } else {
+            format!("FAILED: {}", failures.join("; "))
         }
     }
 
@@ -1184,6 +1611,13 @@ impl<T: WingTransport> WingController<T> {
             .node_id(path)
             .ok_or_else(|| WingError::UnknownPath(path.to_string()))
     }
+}
+
+/// GEQ trim is a 0.25 dB, -15..+15 dB parameter on the WING. Use the node's
+/// advertised range when available and the hardware default otherwise.
+fn quantize_trim(trim_db: f64, range: Option<(f64, f64)>) -> f64 {
+    let (min, max) = range.unwrap_or((-15.0, 15.0));
+    ((trim_db * 4.0).round() / 4.0).clamp(min, max)
 }
 
 fn is_geq_model(model: &str) -> bool {

@@ -100,6 +100,7 @@ impl MockTransport {
         m.add_node("/bus/1/preins/on", NodeValue::Integer(0));
         m.add_node("/bus/1/postins/ins", NodeValue::Text("FX2".into()));
         m.add_node("/bus/1/postins/on", NodeValue::Integer(1));
+        m.add_pia("/bus/1/eq");
 
         m.add_node("/main/1/name", NodeValue::Text("Main L/R".into()));
         m.add_node("/main/1/postins/ins", NodeValue::Text("NONE".into()));
@@ -205,6 +206,60 @@ impl MockTransport {
         }
     }
 
+    fn add_pia(&mut self, eq_path: &str) {
+        let eq_id = self.add_node(eq_path, NodeValue::Float(0.0));
+        let mdl_id = self.next_id;
+        self.add_node(&format!("{eq_path}/mdl"), NodeValue::Text("PIA".into()));
+        self.add_def(NodeDefInfo {
+            id: mdl_id,
+            parent_id: eq_id,
+            name: "mdl".into(),
+            long_name: "MODEL".into(),
+            kind: NodeKind::Enum,
+            read_only: false,
+            min: None,
+            max: None,
+            steps: None,
+            items: vec!["PIA".into()],
+        });
+        let mut add_float = |name: &str, value: f64, min: f64, max: f64| {
+            let id = self.next_id;
+            self.add_node(&format!("{eq_path}/{name}"), NodeValue::Float(value));
+            self.add_def(NodeDefInfo {
+                id,
+                parent_id: eq_id,
+                name: name.into(),
+                long_name: name.to_ascii_uppercase(),
+                kind: NodeKind::Float,
+                read_only: false,
+                min: Some(min),
+                max: Some(max),
+                steps: Some(241),
+                items: vec![],
+            });
+            id
+        };
+        add_float("mix", 100.0, 0.0, 125.0);
+        add_float("gain", 0.0, -12.0, 12.0);
+        for band in geq::PIA_BAND_PARAMS {
+            add_float(band, 0.0, -12.0, 12.0);
+        }
+        let on_id = self.next_id;
+        self.add_node(&format!("{eq_path}/on"), NodeValue::Integer(1));
+        self.add_def(NodeDefInfo {
+            id: on_id,
+            parent_id: eq_id,
+            name: "on".into(),
+            long_name: "ON".into(),
+            kind: NodeKind::Integer,
+            read_only: false,
+            min: Some(0.0),
+            max: Some(1.0),
+            steps: Some(2),
+            items: vec![],
+        });
+    }
+
     fn add_node(&mut self, path: &str, value: NodeValue) -> i32 {
         let id = self.next_id;
         self.next_id += 1;
@@ -229,6 +284,10 @@ impl MockTransport {
     pub fn band_id(&self, slot: u8, band: usize) -> i32 {
         let group_id = 500 + slot as i32 * 100;
         group_id + 10 + band as i32
+    }
+
+    pub fn pia_band_id(&self, band: usize) -> i32 {
+        self.names[&format!("/bus/1/eq/{}", geq::PIA_BAND_PARAMS[band])]
     }
 
     pub fn fail_readback_after_write(&mut self, id: i32) {

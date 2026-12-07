@@ -95,10 +95,21 @@ impl AutoEqApp {
             MUTED
         };
         let target_value = match (&self.destination, self.geq_slot) {
-            (Some(destination), Some(slot)) => format!("{} · FX{}", destination, slot),
+            (Some(destination), Some(_)) => {
+                format!("{} · {}", destination, self.eq_slot_label())
+            }
             _ => "Not selected".into(),
         };
-        let target_detail = format!("Goal: {} · 31-band GEQ", self.goal_label());
+        let target_detail = format!(
+            "Goal: {} · {}-band {}",
+            self.goal_label(),
+            self.correction_band_count(),
+            if self.geq_slot == Some(PIA_SLOT) {
+                "PIA 560"
+            } else {
+                "GEQ"
+            }
+        );
         let target_tone = if self.destination.is_some()
             && self.geq_slot.is_some()
             && self.geq_current.is_some()
@@ -175,7 +186,10 @@ impl AutoEqApp {
                 &mut cols[2],
                 "03",
                 "Apply",
-                "The app writes a safe 31-band correction, verifies every band, and tells you when the room is ready.",
+                &format!(
+                    "The app writes a safe {}-band correction, verifies every band, and tells you when the room is ready.",
+                    self.correction_band_count()
+                ),
             );
         });
 
@@ -286,6 +300,18 @@ impl AutoEqApp {
                         );
                     });
                 }
+                if self.settings.stereo_pair {
+                    ui.add_space(8.0);
+                    ui.label(
+                        RichText::new(format!(
+                            "{} speaker done. Next: Setup → switch to the other speaker, solo it, read \
+                             its GEQ, and tune. Then choose Both and run the center match.",
+                            self.settings.pair_side.label()
+                        ))
+                        .size(10.5)
+                        .color(ACCENT),
+                    );
+                }
                 ui.add_space(10.0);
                 ui.horizontal(|ui| {
                     if done && ui.add(accent_button("Review correction")).clicked() {
@@ -335,10 +361,12 @@ impl AutoEqApp {
                     ACCENT,
                     "ONE CONFIRMATION · HANDS-FREE",
                     "Let the app tune the room",
-                    "The WING plays pink noise. The app sets the mic gain, listens \
-                     through the console's network RTA, writes a safe 31-band \
-                     correction, and verifies it. You can leave the room; macOS \
-                     notifies you when the room is ready.",
+                    &format!(
+                        "The WING plays pink noise. The app sets the mic gain, listens through the \
+                         console's network RTA, writes a safe {}-band correction, and verifies it. \
+                         You can leave the room; macOS notifies you when the room is ready.",
+                        self.correction_band_count()
+                    ),
                     false,
                 );
                 ui.add_space(12.0);
@@ -362,6 +390,18 @@ impl AutoEqApp {
                         checklist(ui, "RTA stream", self.rta_live());
                         checklist(ui, "GEQ read", self.geq_current.is_some());
                         checklist(ui, "Target", self.destination.is_some());
+                        if self.settings.stereo_pair {
+                            checklist(
+                                ui,
+                                &format!("{} solo", self.settings.pair_side.label()),
+                                self.solo_side == Some(self.settings.pair_side),
+                            );
+                        }
+                        checklist(
+                            ui,
+                            "Other OSC muted",
+                            self.live_other_oscillator().is_none(),
+                        );
                     });
                     ui.label(
                         RichText::new(

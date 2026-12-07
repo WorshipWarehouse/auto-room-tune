@@ -15,6 +15,7 @@
 use std::process::Command;
 use std::time::{Duration, Instant};
 
+use crate::wing_service::{GAIN_MAX_DB, GAIN_MIN_DB, GAIN_WINDOW_HIGH_DB, GAIN_WINDOW_LOW_DB};
 use crate::*;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -102,8 +103,12 @@ impl AutoEqApp {
         self.can_measure()
             && self.target.validate().is_ok()
             && self.rta_live()
+            && self.stereo_solo_ready()
+            && self.live_other_oscillator().is_none()
             && !self.balance_running
             && !self.awaiting_apply
+            && !self.center_match.awaiting_confirmation
+            && self.center_match.pending_trim.is_none()
             && !self
                 .auto_run
                 .as_ref()
@@ -120,10 +125,18 @@ impl AutoEqApp {
 
     pub(crate) fn begin_auto_tune(&mut self) {
         if !self.can_auto_tune() {
-            self.error(
-                "Automatic tune needs a connected WING, a streaming RTA, a selected GEQ and a \
-                 destination. Finish Setup first.",
-            );
+            if self.settings.stereo_pair && !self.stereo_solo_ready() {
+                self.error(format!(
+                    "Solo the {} speaker before tuning it. Without a solo, both speakers feed \
+                     the microphone and the correction would be wrong.",
+                    self.settings.pair_side.label()
+                ));
+            } else {
+                self.error(
+                    "Automatic tune needs a connected WING, a streaming RTA, a selected GEQ and a \
+                     destination. Finish Setup first.",
+                );
+            }
             return;
         }
         let run_id = self.next_auto_id;
@@ -353,17 +366,17 @@ impl AutoEqApp {
         // Aim for a healthy, non-clipping channel level. The WING preamp is
         // adjusted first; only when it is already at an endpoint does the
         // oscillator level become the coarse control.
-        let target_low = -26.0;
-        let target_high = -8.0;
+        let target_low = GAIN_WINDOW_LOW_DB;
+        let target_high = GAIN_WINDOW_HIGH_DB;
         if level < target_low {
-            if gain < 45.5 {
+            if gain < GAIN_MAX_DB {
                 if run.gain_steps >= 12 {
                     self.auto_fail("The mic preamp could not reach the target level.".into());
                     return;
                 }
                 self.wing.send(WingCommand::SetInputGain {
                     channel: self.settings.mic_channel,
-                    gain_db: (gain + 3.0).min(45.5),
+                    gain_db: (gain + 3.0).min(GAIN_MAX_DB),
                 });
                 if let Some(run) = self.auto_run.as_mut() {
                     run.gain_steps += 1;
@@ -387,14 +400,14 @@ impl AutoEqApp {
             return;
         }
         if level > target_high {
-            if gain > -3.0 {
+            if gain > GAIN_MIN_DB {
                 if run.gain_steps >= 12 {
                     self.auto_fail("The mic preamp could not reach the target level.".into());
                     return;
                 }
                 self.wing.send(WingCommand::SetInputGain {
                     channel: self.settings.mic_channel,
-                    gain_db: (gain - 3.0).max(-3.0),
+                    gain_db: (gain - 3.0).max(GAIN_MIN_DB),
                 });
                 if let Some(run) = self.auto_run.as_mut() {
                     run.gain_steps += 1;
@@ -512,11 +525,19 @@ impl AutoEqApp {
         let pass = run.pass;
         run.phase = AutoPhase::Done;
         run.next_at = None;
+        let side = if self.settings.stereo_pair {
+            format!(
+                " {} speaker",
+                self.settings.pair_side.label().to_lowercase()
+            )
+        } else {
+            String::new()
+        };
         run.summary = match (baseline, last) {
             (Some(before), Some(after)) => format!(
-                "Finished {pass} pass(es). RMS error {before:.2} → {after:.2} dB toward {goal}."
+                "Finished {pass} pass(es){side}. RMS error {before:.2} → {after:.2} dB toward {goal}."
             ),
-            _ => format!("Finished {pass} pass(es)."),
+            _ => format!("Finished {pass} pass(es){side}."),
         };
         let summary = run.summary.clone();
         self.auto_stop_noise_restore();

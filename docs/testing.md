@@ -7,19 +7,19 @@ cd wing-autoeq
 cargo test --workspace
 ```
 
-Current result: **103 passed, 0 failed**.
+Current result: **140 passed, 0 failed**.
 
 | Area | Tests | What is covered |
 |---|---:|---|
-| `app` | 18 | measurement routing binding; apply-versus-restore completion semantics; WING USB device detection; permission-state mapping; capture-error classification; WING RTA-to-spectrum conversion; automatic-tune preparation, phase transitions, completion rules and pass bounds |
+| `app` | 46 | measurement routing binding; center-match state transitions, trim plans and self-validating confirmation; reference-mic gain normalization (manual and center match); apply-versus-restore completion semantics; WING USB device detection; PIA destination validation; permission-state mapping; capture-error classification; WING RTA-to-spectrum conversion; automatic-tune preparation, phase transitions, completion rules and pass bounds |
 | `audio-engine` unit | 5 | weighting, IEC bands, FFT analyser, calibration |
 | `audio-engine` parity | 3 | 31 bands, 240 hires points, A/B/C/Z vs C++ |
-| `geq` | 10 | centres, quantisation, flatness, cascade, influence matrix, TRU |
+| `geq` | 11 | centres, quantisation, flatness, cascade, influence matrix, TRU, PIA 560 ten-band mapping |
 | `measurement` | 16 | calibration, quality, averaging, normalisation, sessions |
-| `optimizer` | 13 | error metrics, smoothing, limits, nulls, prediction |
-| `storage` | 11 | settings, curves, measurements, snapshots, atomic files, IDs |
+| `optimizer` | 14 | error metrics, smoothing, limits, nulls, prediction, PIA active-band constraint |
+| `storage` | 12 | settings, curves, measurements, snapshots, pair profiles, atomic files, IDs |
 | `target-curves` | 8 | interpolation, CSV, validation, editing |
-| `wing-controller` | 19 | mock discovery, inventory, GEQ mapping, read-only gate, stale-state refusal for apply/restore, verified writes, rollback, oscillator, RTA decoding |
+| `wing-controller` | 25 | mock discovery, inventory, GEQ mapping, built-in PIA 560 read/write, read-only gate, stale-state refusal for apply/restore, verified writes, trim writes, rollback, oscillator, RTA decoding |
 
 The mock console is compiled only under `#[cfg(test)]`; it cannot appear in the
 running application. There is no demo mode and no synthetic "live" data.
@@ -86,6 +86,9 @@ Run this on an unused output/insert, not a live PA. Keep monitor levels low.
 - [ ] Read pre and post inserts; confirm `NONE`/`FXn` and active state.
 - [ ] Load a GEQ in an unused FX slot; confirm it is listed.
 - [ ] Read all 31 bands, type and trim; compare with the console screen.
+- [ ] On a bus, matrix or main strip, select PIA 560, enable the EQ and set mix
+  to 100%; read the ten bands and output gain. Confirm PIA is refused on a
+  channel strip and when the model, bypass or mix does not match.
 - [ ] Confirm no write occurred while the session was read-only.
 
 ### 2. Oscillator pass
@@ -111,6 +114,9 @@ Run this on an unused output/insert, not a live PA. Keep monitor levels low.
   source mid-measurement.
 - [ ] Confirm the app reads the mic preamp gain, adjusts it into the −26…−8 dB
   window, and raises oscillator level only when the preamp reaches an endpoint.
+- [ ] Start a manual wireless measurement with the preamp low; confirm 3 dB
+  preamp steps toward −26…−8 dB, then a usable signal starts the capture. Stop
+  or fail the run and confirm the previous gain is restored.
 - [ ] Select the WING USB input; confirm the app labels it and prefers it when no
   device is saved.
 - [ ] Select the USB channel carrying the mic's WING input and confirm the app
@@ -165,10 +171,49 @@ trusting AutoEQ output.
 - [ ] Confirm the macOS notification arrives and the app state shows the final
   result when the operator is in another room.
 
-### 8. Speaker balance pass
+### 8. Center match and speaker balance
 
 - [ ] Confirm oscillator-fed channels are panned hard left, then hard right, and
   the original pan values are restored even after a failure.
 - [ ] Confirm the reported louder side matches an SPL meter or trusted reference.
-- [ ] Confirm a difference under 1 dB does not suggest a write.
-- [ ] Apply a suggested Main 1 balance; verify the sign and amount on the console.
+- [ ] Confirm a difference at or below the workflow threshold does not suggest
+  a write (0.75 dB in the stereo center match; 1.0 dB for the single-speaker
+  Main 1 suggestion).
+- [ ] In single-speaker mode, apply a suggested Main 1 balance; verify the sign
+  and amount on the console.
+- [ ] In stereo mode, bind both side GEQs, tune each side, then measure both from
+  the center seat. Confirm the plan names the louder side and offers both lower
+  and raise alternatives, with lower recommended unless it hits a trim stop.
+- [ ] Confirm the trim dialog shows the exact FX slot, current and new trim, and
+  saves a snapshot before writes are enabled.
+- [ ] Apply the recommended trim; verify the GEQ output trim on the console and
+  that all bands are unchanged. Confirm the app asks for a confirmation sweep.
+- [ ] Rerun the center sweep and confirm it reports the before/after level and
+  the response average/worst mismatch, with an explicit pass or review result.
+- [ ] Confirm a confirmation only passes when both sides ran through the same
+  FX slot/destination/insert, the applied side's trim is still on the console,
+  and both GEQ band shapes are unchanged.
+- [ ] Change the side GEQ between measurement and trim confirmation; confirm the
+  stale-state check refuses the write and reports the mismatch.
+- [ ] Confirm the center sweep temporarily configures the WING RTA input and
+  restores the previous RTA source/tap/detector/decay and pans after success or
+  failure.
+- [ ] Confirm the sweep displays and uses the same RTA channel shown in Setup,
+  and that frames tagged with another input channel are rejected.
+- [ ] With both sides below the healthy window, confirm the baseline sweep raises
+  the WING reference-mic preamp, verifies the readback, and shows the gain in
+  the result; confirm the confirmation reuses and holds that gain.
+- [ ] Change the mic preamp gain between a baseline and its confirmation; confirm
+  the confirmation restores the baseline gain before comparing levels.
+- [ ] Change a side GEQ while the center sweep is running; confirm the before/
+  after state check discards the result instead of planning a trim.
+- [ ] Disconnect or mute the measurement input during a sweep; confirm the app
+  refuses the quiet/unstable capture (below −60 dBFS or more than 8 dB spread)
+  rather than offering a trim.
+- [ ] Disconnect during a sweep; on reconnect confirm the app restores the RTA
+  configuration captured before the sweep.
+- [ ] Make the second trim write fail (for example, unplug the console after the
+  dialog); confirm the previous confirmed trim record is kept rather than
+  silently discarded.
+- [ ] Restore the pre-trim snapshot; confirm both bands and output trim return to
+  their original values.

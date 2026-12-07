@@ -58,6 +58,33 @@ fn flat_input_produces_no_change() {
 }
 
 #[test]
+fn pia_560_correction_only_moves_its_ten_bands() {
+    let measured = response(|f| bump(f, 63.0, 6.0, 0.5));
+    let cfg = OptimizerConfig {
+        max_change_per_pass_db: 8.0,
+        max_cut_db: -8.0,
+        ..OptimizerConfig::default()
+    };
+    let p = run(
+        &measured,
+        &TargetCurve::flat(),
+        &GeqState::flat(GeqType::Pia560),
+        &cfg,
+    );
+    assert!(p.improvement_db() > 0.5, "{}", p.improvement_db());
+    assert!(
+        p.proposed.gains_db[5] < -1.0,
+        "{:?}",
+        p.proposed.gains_db[5]
+    );
+    for (i, gain) in p.proposed.gains_db.iter().enumerate() {
+        if !geq::PIA_BAND_INDICES.contains(&i) {
+            assert_eq!(*gain, 0.0, "inactive band {i} was changed");
+        }
+    }
+}
+
+#[test]
 fn removes_a_broad_hump_and_improves_the_error() {
     let measured = response(|f| bump(f, 100.0, 6.0, 0.5));
     let cfg = OptimizerConfig {

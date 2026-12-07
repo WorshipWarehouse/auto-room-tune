@@ -13,7 +13,7 @@ mod config;
 
 pub use config::OptimizerConfig;
 
-use geq::{band_label, quantize_gain, GeqModel, GeqState, BAND_CENTERS_HZ, BAND_COUNT};
+use geq::{band_label, GeqModel, GeqState, BAND_CENTERS_HZ, BAND_COUNT};
 use measurement::{FrequencyResponse, ResponsePoint};
 use target_curves::TargetCurve;
 
@@ -117,7 +117,7 @@ pub fn optimize(
     }
 
     let a = model.influence_matrix(current.kind, &freqs);
-    let caps = null_caps(&freqs, &nulls, config);
+    let caps = null_caps(&freqs, &nulls, config, current.kind);
 
     let mut x = vec![0.0f64; BAND_COUNT];
     let mut linear_desired = desired.clone();
@@ -220,7 +220,11 @@ pub fn optimize(
         .max(0.0);
     let max_cut_used = proposed.gains_db.iter().cloned().fold(0.0, f64::min);
 
-    let blocked_bands: Vec<usize> = (0..BAND_COUNT)
+    let blocked_bands: Vec<usize> = current
+        .kind
+        .band_indices()
+        .iter()
+        .copied()
         .filter(|&i| band_touches_null(i, &freqs, &nulls))
         .collect();
     let mut warnings = Vec::new();
@@ -264,7 +268,7 @@ pub fn optimize(
     // means another pass can still help.
     let mut needs_second_pass = false;
     let predicted_at_bands = predict(measured, current, &proposed, model, &BAND_CENTERS_HZ);
-    for i in 0..BAND_COUNT {
+    for &i in current.kind.band_indices() {
         if delta[i].abs() + 1e-9 >= config.max_change_per_pass_db {
             let wanted = interp_values(&freqs, &t, BAND_CENTERS_HZ[i]);
             let residual = wanted - predicted_at_bands[i];
@@ -280,11 +284,10 @@ pub fn optimize(
                 .into(),
         );
     }
-    if proposed
-        .gains_db
-        .windows(2)
-        .any(|p| (p[1] - p[0]).abs() > config.max_adjacent_delta_db + 1e-6)
-    {
+    if current.kind.band_indices().windows(2).any(|p| {
+        (proposed.gains_db[p[1]] - proposed.gains_db[p[0]]).abs()
+            > config.max_adjacent_delta_db + 1e-6
+    }) {
         warnings.push(
             "Adjacent-band difference limit could not be met; review the proposal before \
              applying."
@@ -377,8 +380,8 @@ fn objective(
     for &v in g {
         sum += cfg.regularization * v * v;
     }
-    for pair in g.windows(2) {
-        let diff = pair[1] - pair[0];
+    for pair in current.kind.band_indices().windows(2) {
+        let diff = g[pair[1]] - g[pair[0]];
         sum += cfg.smoothness_penalty * diff * diff;
     }
     sum
@@ -412,16 +415,19 @@ fn gradient(
         .zip(&current.gains_db)
         .map(|(xi, c)| xi + c)
         .collect();
-    for j in 0..BAND_COUNT {
+    for &j in current.kind.band_indices() {
         grad[j] += 2.0 * cfg.regularization * g[j];
     }
     for j in 0..BAND_COUNT {
         let mut lap = 0.0;
-        if j > 0 {
-            lap += g[j] - g[j - 1];
-        }
-        if j + 1 < BAND_COUNT {
-            lap += g[j] - g[j + 1];
+        let active = current.kind.band_indices();
+        if let Some(pos) = active.iter().position(|&b| b == j) {
+            if pos > 0 {
+                lap += g[j] - g[active[pos - 1]];
+            }
+            if pos + 1 < active.len() {
+                lap += g[j] - g[active[pos + 1]];
+            }
         }
         grad[j] += 2.0 * cfg.smoothness_penalty * lap;
     }
@@ -439,7 +445,7 @@ fn project(
         .collect();
     for _ in 0..200 {
         let mut changed = false;
-        for i in 0..BAND_COUNT {
+        for &i in current.kind.band_indices() {
             let (lo, hi) = limits(i, current, cfg);
             let clamped = g[i].clamp(lo, hi).min(caps[i]);
             if (clamped - g[i]).abs() > 1e-12 {
@@ -447,17 +453,19 @@ fn project(
                 changed = true;
             }
         }
-        for i in 0..BAND_COUNT - 1 {
-            let diff = g[i + 1] - g[i];
+        let active = current.kind.band_indices();
+        for pair in active.windows(2) {
+            let (i, next) = (pair[0], pair[1]);
+            let diff = g[next] - g[i];
             if diff > cfg.max_adjacent_delta_db {
                 let e = (diff - cfg.max_adjacent_delta_db) / 2.0;
                 g[i] += e;
-                g[i + 1] -= e;
+                g[next] -= e;
                 changed = true;
             } else if diff < -cfg.max_adjacent_delta_db {
                 let e = (-diff - cfg.max_adjacent_delta_db) / 2.0;
                 g[i] -= e;
-                g[i + 1] += e;
+                g[next] += e;
                 changed = true;
             }
         }
@@ -484,16 +492,18 @@ fn enforce_limits(
     cfg: &OptimizerConfig,
     caps: &[f64; BAND_COUNT],
 ) {
-    for i in 0..BAND_COUNT {
+    for &i in state.kind.band_indices() {
         let (lo, hi) = limits(i, current, cfg);
         // Quantise the bounds inward so the final value is both a legal
         // console step and inside every limit.
-        let q_lo = (lo / 0.25).ceil() * 0.25;
-        let q_hi = (hi / 0.25).floor() * 0.25;
-        let cap = (caps[i].min(hi) / 0.25).floor() * 0.25;
+        let step = state.kind.gain_step_db();
+        let q_lo = (lo / step).ceil() * step;
+        let q_hi = (hi / step).floor() * step;
+        let cap = (caps[i].min(hi) / step).floor() * step;
         let upper = q_hi.min(cap);
         let lower = q_lo.min(upper);
-        state.gains_db[i] = quantize_gain(state.gains_db[i]).clamp(lower, upper);
+        state.gains_db[i] =
+            geq::quantize_gain_for(state.gains_db[i], state.kind).clamp(lower, upper);
     }
 }
 
@@ -553,9 +563,14 @@ fn detect_nulls(freqs: &[f64], levels: &[f64], cfg: &OptimizerConfig) -> Vec<boo
     out
 }
 
-fn null_caps(freqs: &[f64], nulls: &[bool], cfg: &OptimizerConfig) -> [f64; BAND_COUNT] {
+fn null_caps(
+    freqs: &[f64],
+    nulls: &[bool],
+    cfg: &OptimizerConfig,
+    kind: geq::GeqType,
+) -> [f64; BAND_COUNT] {
     let mut caps = [cfg.max_boost_db; BAND_COUNT];
-    for i in 0..BAND_COUNT {
+    for &i in kind.band_indices() {
         if band_touches_null(i, freqs, nulls) {
             caps[i] = caps[i].min(cfg.null_boost_limit_db);
         }

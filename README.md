@@ -1,233 +1,320 @@
 # WING AutoEQ
 
-A native macOS Rust application that tunes a sound system through the WING's own
-network RTA. The measurement microphone plugs into a WING input; the console
-streams its 120-band RTA over Ethernet or Wi-Fi, so the Mac does not need a USB
-cable or microphone permission. The app compares that RTA with Flat or a target
-curve and writes a safe, constrained correction to a Behringer WING 31-band
-Graphic EQ.
+**Wireless, automated room tuning for Behringer WING consoles.**
 
-The WING is both the source and the input: its pink-noise oscillator feeds the
-PA and its RTA measures the microphone. The app never changes console routing.
-It temporarily points the RTA at the mic input, adjusts preamp gain and
-oscillator level, measures, writes the GEQ, verifies the result, and restores
-the RTA settings. USB audio remains available as a fallback measurement path.
+[![Platform: macOS 11+](https://img.shields.io/badge/platform-macOS%2011%2B-lightgrey.svg)](#requirements)
+[![Rust 1.85+](https://img.shields.io/badge/rust-1.85%2B-orange.svg)](#build-from-source)
+[![License: GPL-3.0-only](https://img.shields.io/badge/license-GPL--3.0--only-blue.svg)](LICENSE)
 
-## Signal path
+WING AutoEQ turns a Behringer WING and a measurement microphone into a guided
+room-correction system. The console plays pink noise, streams its own 120-band
+RTA to a Mac over Ethernet or Wi-Fi, and the app writes a constrained 31-band
+FX GEQ or ten-band built-in PIA 560 correction — with a snapshot, a single
+confirmation for the automatic run, and a read-back of every band.
+
+The microphone plugs into the WING, not the Mac. The default path needs no USB
+cable, no audio interface, and no macOS microphone permission. The app never
+changes console routing, and an automatic run can finish while the operator is
+elsewhere in the building.
+
+![WING AutoEQ Room tune screen](docs/screenshots/start-1460.png)
+
+> **Project status:** the measurement, automatic-tune, speaker-balance, write and
+> verification paths are implemented and covered by software tests, but this
+> build has **not been validated on a physical WING or with a real microphone**.
+> See [Validation status](#validation-status) before relying on it for a service.
+
+## Contents
+
+- [What it does](#what-it-does)
+- [How it works](#how-it-works)
+- [Screenshots](#screenshots)
+- [Requirements](#requirements)
+- [Install](#install)
+- [Before you start](#before-you-start)
+- [First tune](#first-tune)
+- [Safety model](#safety-model)
+- [Measurement sources](#measurement-sources)
+- [Architecture](#architecture)
+- [Build from source](#build-from-source)
+- [Validation status](#validation-status)
+- [Documentation](#documentation)
+- [License](#license)
+
+## What it does
+
+- **Automatic room tune.** One confirmation arms a complete run: set the mic
+  preamp gain and test-noise level, measure the room, solve a correction,
+  snapshot the GEQ, write it, and re-measure to verify. The run ends when the
+  response is within 1 dB RMS of the target, when it stops improving, or at the
+  pass limit. It then returns the console RTA and oscillator to their previous
+  state and posts a macOS notification.
+- **Wireless measurement.** The WING's native 120-band RTA is streamed over the
+  network while the app temporarily points the RTA at the reference-mic input.
+  Signal level, stability and electrical-loopback checks run before a
+  measurement is accepted.
+- **Reviewable corrections.** Measured, target and predicted responses are
+  plotted together, with a 31-band correction strip and warnings. Only bands
+  that actually change are written; every band and the output trim are read back
+  afterwards.
+- **Stereo center match.** With the speaker-pair workflow on, the app pans the
+  oscillator-fed channels left and right, measures level and response at the
+  center seat, and proposes one per-side GEQ output trim: lower the louder
+  speaker (recommended, no added headroom) or raise the quieter one. The trim is
+  written only after confirmation and a snapshot, then both sides are measured
+  again to confirm level and response match. The confirmation only passes when
+  both sweeps used the same RTA input, oscillator routing, FX slot, destination
+  and insert, the applied trim is still on the console, and neither GEQ's band
+  shape changed. In single-speaker mode the same sweep still offers the Main 1
+  balance check.
+  If both sides are outside the healthy input window, the baseline sweep may
+  adjust the WING reference-mic preamp gain (verified readback) before
+  measuring; the confirmation restores and holds that same gain.
+- **Targets and history.** Flat response or a saved custom curve with draggable
+  points and CSV import/export. Measurements, corrections and GEQ snapshots are
+  kept locally, with undo for the last write and guarded snapshot restore.
+- **Safe by default.** Console writes stay gated until a change is confirmed. A
+  snapshot is mandatory before the first write, and a failed verification
+  attempts to roll back every written band and reports any failure.
+
+## How it works
 
 ```text
-measurement mic → WING input → WING RTA (TCP 2222) → this app
-WING pink-noise oscillator ───────────────────────→ PA / room
-this app → WING 31-band GEQ, preamp gain, channel pans, main balance
+reference mic ──▶ WING input ──▶ WING RTA ──▶ Ethernet / Wi-Fi ──▶ WING AutoEQ
+WING pink-noise oscillator ────────────────▶ PA and room
+WING AutoEQ ──▶ 31-band GEQ or PIA 560 · mic preamp gain · channel pans · Main 1 balance
 ```
 
-Measure, apply, then measure again. Repeat until the response matches the goal.
+1. **Connect.** The app discovers the console or connects to an IP address
+   through libwing 1.0.6. It reads the console identity, strip and insert
+   inventory, and the available GEQ slots. The session is read-only until a
+   change is explicitly confirmed.
+2. **Prepare.** On the wireless path the app temporarily points the WING RTA at
+   the chosen mic input. The automatic run also adjusts the mic preamp gain and
+   test-noise level once, before the first pass, and checks that the signal is
+   present, stable and not an electrical loopback. Console routing is never
+   modified; a manual USB measurement can trim the console preamp when the mic
+   input is outside the healthy window.
+3. **Measure.** Pink noise plays through the PA while the console streams its
+   120-band RTA over TCP. The app averages the response for a clean, repeatable
+   curve.
+4. **Solve.** The response is normalized, smoothed and fitted against the target
+   with a weighted, regularized solver. Boost, cut, per-pass and adjacent-band
+   limits — plus null protection — keep the correction inside the GEQ's safe
+   range. The 31-band model covers 20 Hz–20 kHz and models both WING `STD` and
+   `TRU` filter modes.
+5. **Snapshot and write.** Nothing is written without confirmation. The current
+   GEQ state is saved first, re-read immediately before writing, and only
+   changed bands (and, for a confirmed center-match trim, the output trim) are
+   sent. Every active band (31 or 10) and the trim are verified afterwards; on failure the app
+   attempts to roll back every written value and reports any rollback failure.
+6. **Verify and repeat.** The room is measured again on the corrected response.
+   The automatic run repeats until it reaches the goal, stops improving, or
+   exhausts its pass limit (3 by default, 5 maximum). The RTA and oscillator are
+   then returned to their original state.
 
-> **Hardware status:** the complete measurement, automatic-tune, balance and
-> write-verification paths are implemented and covered by software tests, but
-> this build has **not been validated on a physical WING or with a real
-> microphone**. The RTA stream format and meter scaling follow the WING protocol
-> and libwing, but the acoustic loop is unverified. The mock console is compiled
-> only for tests; the application never displays mock data as live console data.
-> See [DEVELOPMENT.md](DEVELOPMENT.md#known-issues-and-limitations) and
-> [docs/testing.md](docs/testing.md).
+## Screenshots
 
-## What is implemented
+The guided workflow keeps one decision per screen. These screens show the
+disconnected first-run state; live data appears once a console is connected.
 
-- **Audio engine** — CPAL input capture from the WING USB audio interface (or
-  another CoreAudio input), device/channel enumeration, RustFFT analysis,
-  1/3-octave and 1/24-octave spectra, A/B/C/Z weighting, exponential averaging,
-  peak hold, clipping detection, microphone calibration.
-- **Wireless measurement** — the WING's native 120-band RTA over the network,
-  temporary mic-input RTA routing, automatic preamp gain and noise-level setup,
-  signal/stability quality checks, electrical loopback rejection and saved
-  history. USB capture remains a fallback.
-- **Automatic room tune** — one confirmed arm runs gain setup, measurement,
-  solve, snapshot, apply, verification and up to five passes, restores the RTA
-  and oscillator, and posts a macOS notification when finished. It can run while
-  the user is in another room.
-- **Speaker balance** — temporarily pans the oscillator-fed channels hard left
-  and right, measures the microphone level on each side, restores the pans, and
-  optionally writes a confirmed Main 1 balance correction.
-- **WING control** — discovery and manual IP connection through libwing 1.0.6,
-  identity, strip/insert inventory, runtime GEQ discovery, oscillator control and
-  read-only routing checks.
-- **GEQ model** — all 31 bands, 20 Hz–20 kHz, `STD` biquad cascade and `TRU`
-  log-frequency interpolation, influence matrix for the optimizer.
-- **AutoEQ** — weighted, smoothed, regularised solver with boost/cut/per-pass/
-  adjacent-band limits, null protection and configurable range and smoothing.
-- **Target curves** — flat built-in curve, numeric and draggable point editing,
-  CSV import/export, persistence.
-- **Storage** — settings, curves, measurements, GEQ snapshots and correction
-  history under `~/Library/Application Support/WingAutoEQ`.
-- **Safety** — read-only by default, explicit confirmations, mandatory snapshot,
-  destination verification, per-band write verification and rollback.
+| Connect: console | Connect: reference mic |
+|:---:|:---:|
+| ![Connect step: WING IP address and discovery](docs/screenshots/connect-1120.png) | ![Connect step: wireless reference microphone input](docs/screenshots/mic-1120.png) |
+| **1 · Console** — join the console's network by IP or discovery. Writes are gated until a GEQ change is confirmed. | **2 · Reference mic** — the wireless path is the default. The mic stays in the WING input; no USB device is opened. |
 
-The original ProdMesh Remote RTA C++ application is untouched. The Rust analyzer
-is validated against its `src/dsp.h` with golden fixtures (< 1e-6 dB delta).
+| Connect: target | Measure: automatic tune |
+|:---:|:---:|
+| ![Connect step: speaker bus, GEQ slot and target curve](docs/screenshots/setup-target-1120.png) | ![Measure screen: automatic tune card and readiness checks](docs/screenshots/measure-1120.png) |
+| **3 · Target** — choose the speaker bus, insert point, GEQ slot and flat or custom goal. The correction is written only to that GEQ. | **Measure** — one confirmation starts the hands-free run. The card lists the readiness checks that must pass before the first automatic pass. |
 
-## Build
+## Requirements
 
-Requirements: macOS, Rust stable (1.85+), Xcode command-line tools, a measurement
-microphone connected to a WING input, and network access to the WING. USB audio
-is only needed for the fallback measurement path.
+- macOS 11 or later. The included prebuilt bundle targets Apple silicon.
+- A Behringer WING on the same Ethernet or Wi-Fi network as the Mac.
+- A measurement microphone connected to a WING input (channel 1 by default).
+- For the fallback USB measurement path only: the WING USB audio interface and
+  macOS microphone permission.
+- To build: Rust 1.85+ and the Xcode command-line tools.
+
+## Install
+
+A prebuilt Apple silicon bundle is included at `outputs/WING AutoEQ.app`. Copy it
+to `/Applications` and open it.
+
+The checked-in bundle is ad-hoc signed, not notarized. A copy downloaded from
+GitHub may be blocked by Gatekeeper: right-click the app and choose **Open**, or
+remove the `com.apple.quarantine` attribute. The release workflow in
+[docs/release.md](docs/release.md) produces a Developer ID-signed and notarized
+build when the repository signing secrets are configured.
+
+## Before you start
+
+The app corrects an existing WING GEQ; it does not create one. Prepare the
+console once before the first run:
+
+- **Standard path:** load a 31-band GEQ into an FX slot and insert it on the
+  speaker bus or output you want to correct.
+- **No-FX-slot path (PIA 560):** on a bus, matrix or main strip, select the
+  built-in **PIA 560** EQ model and enable that EQ, with mix at 100%. The app
+  reads and writes its ten octave bands (31 Hz–16 kHz) directly, so no FX slot
+  or insert is used. This is intended for sub and other broad corrections and
+  is single-target only; stereo center match still uses FX-slot GEQs.
+- Route the WING pink-noise oscillator to at least one channel that feeds the PA.
+  The app verifies this and refuses to measure if no oscillator-fed channel is
+  found.
+- Connect the reference microphone to the chosen WING input and enable phantom
+  power on the console if the microphone needs it.
+- Put the Mac and the WING on the same network, turn the PA on at a normal
+  operating level, and keep the room quiet while measuring.
+- Warn anyone in the room: the tune plays audible pink noise.
+
+## First tune
+
+1. **Connect the console.** Open **Connect → Console**, enter the WING's address
+   or use **Discover**, then connect. The app begins reading the console RTA as
+   soon as the session is up.
+2. **Confirm the mic input.** On **Connect → Mic**, leave **WING network ·
+   wireless** selected and choose the WING input carrying the reference mic.
+   Add a calibration CSV under **Calibration (optional)** if the microphone has
+   one.
+3. **Choose the destination.** On **Connect → Target**, select the speaker bus,
+   insert point and GEQ FX slot, then **Read GEQ**. Pick **Flat response** or a
+   saved curve as the goal. **Edit target…** opens the curve editor.
+4. **Place the microphone** where people sit, then press **Start automatic
+   tune** on **Room tune** or **Measure** and confirm. The app handles gain,
+   noise, measurement, correction and verification.
+   For a manual wireless measurement, the app trims the WING reference-mic
+   preamp in 3 dB steps toward the healthy input window (raising a quiet mic,
+   lowering a hot one) and restores the previous gain if the run is stopped or
+   fails; the automatic run normalizes gain the same way.
+5. **Leave the room if you like.** A macOS notification is posted when the run
+   finishes. Stop it at any time with **Stop automatic tune** on **Room tune** or
+   **Measure**; the test noise stops immediately and the RTA is restored.
+   **Review** then shows the measured, goal and predicted responses and exactly
+   what was written.
+6. **Check or undo.** **History** holds every measurement, correction and
+   snapshot. **Undo last write** restores the previous GEQ; snapshot restore
+   refuses if the console changed since the snapshot was taken.
+
+**Stop measurement** mutes the oscillator immediately. Closing the window stops
+the oscillator and restores the RTA source. If the connection drops during a
+measurement, the app requests an oscillator stop and reports the loss; the RTA
+source is restored when the console reconnects.
+
+## Safety model
+
+| Gate | Behavior |
+|---|---|
+| Read-only session | The console is readable as soon as it connects, but writes stay disabled until a change is armed. |
+| Explicit confirmation | The automatic run needs one confirmation. Manual actions — starting the oscillator, a single measurement, the center-match sweep, a per-side trim, applying a correction and restoring a snapshot — each ask separately. |
+| Mandatory snapshot | The GEQ state is saved before the first write of a run and is available for undo. |
+| Destination verification | The selected bus, insert point and GEQ slot are checked before a measurement is bound to them. |
+| Per-band verification | All active bands (31 for a GEQ, 10 for PIA 560) and the output gain/trim are read back after the write. If a value does not verify, the app attempts to roll back every band and trim value it wrote and reports any failure. |
+| Stale-state protection | A restore re-reads the console and aborts if the GEQ no longer matches the expected state. |
+
+## Measurement sources
+
+| Path | Signal chain | Use it for |
+|---|---|---|
+| **WING network** (default) | Reference mic → WING input → WING 120-band RTA → Ethernet or Wi-Fi | Automatic tune and normal measurements. No USB cable or microphone permission. |
+| **USB audio** (fallback) | Reference mic → WING USB audio interface → CoreAudio → CPAL | Manual measurement and verification when the network RTA is unavailable. Requires microphone permission. |
+
+Automatic tune requires the wireless RTA. It cannot run over the USB fallback;
+USB is there for a manual measurement path and for diagnosing input problems.
+The app never presents mock console data as live data — the mock console is
+compiled only for tests.
+
+## Architecture
+
+| Crate | Responsibility |
+|---|---|
+| `app` | egui/eframe interface, guided workflows, worker threads |
+| `audio-engine` | CPAL capture, FFT, RTA, weighting, calibration |
+| `measurement` | Sessions, quality checks, response normalization |
+| `target-curves` | Targets, interpolation, CSV, validation |
+| `geq` | 31-band WING GEQ model, quantization, response |
+| `optimizer` | Constrained AutoEQ solver and safety limits |
+| `wing-controller` | libwing transport, discovery, GEQ and oscillator access |
+| `storage` | Atomic local persistence |
+
+The UI never performs console or audio I/O directly. Audio and WING work run on
+dedicated worker threads, so a silent console or a stalled device cannot freeze
+the interface. Settings, curves, measurements, snapshots and correction history
+live under `~/Library/Application Support/WingAutoEQ`.
+
+The Rust analyzer is validated against the original ProdMesh Remote RTA
+`src/dsp.h` with golden fixtures (under 1e-6 dB delta). The C++ application
+itself is unchanged.
+
+## Build from source
 
 ```bash
-cd wing-autoeq
 cargo build --workspace
+cargo run -p wing-autoeq
 ```
 
-Build a signed app bundle and zip:
+Build a signed `.app` bundle and zip:
 
 ```bash
 ./scripts/package_macos.sh
 ```
 
-Without a signing identity this uses the ad-hoc fallback. See
-[docs/release.md](docs/release.md) for Developer ID signing and notarization.
-
-Run the app:
-
-```bash
-cargo run -p wing-autoeq
-```
-
-Run the built-in DSP/optimizer selftest:
+Run the built-in DSP and optimizer selftest:
 
 ```bash
 cargo run -p wing-autoeq -- --selftest
-# audio DSP: OK; optimizer: 1.47 dB improvement
-# PASS
 ```
 
-For a terminal microphone/capture diagnostic, launch the bundled executable so
-macOS attributes microphone permission to the application:
-
-```bash
-"outputs/WING AutoEQ.app/Contents/MacOS/wing-autoeq" --audio-diagnostic
-```
-
-The command prints the AVFoundation authorization state, discovered inputs, the
-capture result and any device errors. It exits non-zero unless actual samples
-arrive. The Setup page exposes the same test interactively.
-
-Run the test suite:
+Run the complete test suite:
 
 ```bash
 cargo test --workspace
 ```
 
-A prebuilt macOS arm64 bundle is available at
-`outputs/WING AutoEQ.app`. The checked-in copy is ad-hoc signed, not notarised:
-the local copy launches directly, but a copy downloaded from GitHub may need
-right-click → Open (or removal of `com.apple.quarantine`) before Gatekeeper
-allows it. The release workflow in
-[docs/release.md](docs/release.md) builds a Developer ID-signed and notarized
-artifact when the repository signing secrets are configured, with an explicit
-ad-hoc fallback for local development.
+For a terminal microphone diagnostic, launch the bundled executable so macOS
+attributes microphone permission to the application:
 
-## Guided workflow
+```bash
+"outputs/WING AutoEQ.app/Contents/MacOS/wing-autoeq" --audio-diagnostic
+```
 
-![WING AutoEQ start screen](docs/screenshots/start-1120.png)
+It prints the AVFoundation authorization state, discovered inputs, capture
+result and any device errors, and exits non-zero unless samples arrive. The
+Connect page exposes the same check interactively.
 
-Start leads with the hands-free automatic tune and three live status tiles. Setup
-is a three-step console / mic / target wizard; advanced test-noise, routing and
-measurement controls stay collapsed until they are needed.
+## Validation status
 
-![WING AutoEQ setup target step](docs/screenshots/setup-target-1120.png)
+**Implemented and tested in software:** the DSP pipeline and C++ parity fixtures,
+GEQ response model, optimizer limits, storage, protocol parsing, and the
+measurement, apply, verify, rollback and restore flows.
 
-## First run and setup
+**Not yet validated on hardware:** the acoustic loop from console to room and
+back, RTA metering and scaling on a real WING, gain staging with a physical
+microphone, write timing, the exact GEQ filter behavior (`STD` Q and `TRU`
+interpolation are design assumptions), and the automatic tune running end to end
+against a console. Speaker balance is a relative level check at one microphone
+position, not an SPL calibration.
 
-1. Put `WING AutoEQ.app` in `/Applications` and open it. If Gatekeeper blocks a
-   downloaded copy, use right-click → Open; a Developer ID + notarized release
-   does not require that workaround.
-2. **Room tune** opens with a three-step console rail and one automatic action.
-   Open **Connect** and use its **1 Console / 2 Mic / 3 Target** sub-steps to
-   connect the WING by IP address or discovery. Writes stay gated until you
-   confirm a GEQ change.
-3. In **Connect → Point the app at the room mic**, leave **WING network · wireless**
-   selected and choose the WING input channel that carries the mic. The app
-   points the console RTA at that input only during a measurement. No USB cable
-   or macOS microphone permission is needed. **USB audio** remains available as
-   a fallback; it exposes the usual permission and device diagnostics.
-4. Still in **Connect**, choose the EQ destination, insert point and GEQ FX slot,
-   then read the GEQ. Choose **Flat response** or a saved target curve as the
-   goal. Use **Edit target…** only if you want to change a curve.
-
-## Using it
-
-1. Open **Connect**, scan or enter the WING's IP address, and connect. Keep
-   **WING network · wireless** selected and choose the mic's WING input channel.
-   The app starts the RTA stream when the console connects. Add a calibration CSV
-   under **Calibration (optional)** if the microphone has one.
-2. Choose the EQ destination, insert point and GEQ FX slot and read the GEQ.
-   Choose Flat response or a saved target curve as the goal. The oscillator
-   controls live under **Test noise & measurement (advanced)**; the guided and
-   automatic paths set them up for you.
-3. For a hands-off run, open **Room tune** and press **Start automatic tune**.
-   One confirmation arms it; it then sets mic gain and pink-noise
-   level, measures, solves, snapshots and applies the GEQ, re-measures to verify,
-   and repeats up to the chosen number of passes. It stops early when the response
-   is within 1 dB RMS of the goal or stops improving, restores the RTA and
-   oscillator, and posts a macOS notification. You can leave the room.
-4. **Measure** also carries the advanced single measurement and the left/right
-   speaker check. For a manual run, open **Measure → Manual measurement** and
-   click **Start measurement**. The app verifies the insert, reads the GEQ,
-   checks that the WING oscillator feeds a
-   console channel, asks for confirmation, unmutes the oscillator and waits for a
-   clean signal. The measurement is bound to that FX slot, destination and insert
-   point.
-5. Review the measured/goal/predicted graph in **Review** and generate a
-   correction. Inspect the bar strip, warnings and optional per-band detail.
-6. Apply with confirmation. A snapshot is saved before the first write; the GEQ
-   is re-read immediately before writing, only changed bands are written, and all
-   31 bands plus trim are verified afterwards. The previous values are restored on
-   failure. Measure again and repeat until the room matches the goal.
-7. **History** contains measurements, snapshots, correction history, undo of the
-   last write, and snapshot restore. Restore also snapshots the current state and
-   refuses if the console changed first.
-
-**Stop Measurement** stops the oscillator immediately. The window close path and
-the WING heartbeat also request an oscillator stop.
-
-**Speaker balance** lives on **Measure**. It temporarily pans every channel the
-oscillator feeds hard left, measures the mic level, pans hard right, measures
-again, restores the original pans and reports which side is louder. If the
-difference is at least 1 dB it offers a confirmed Main 1 balance write. This is
-a relative level check at one microphone position, not an SPL calibration; verify
-the balance direction on the console before relying on it.
-
-## Workspace
-
-| Crate | Responsibility |
-|---|---|
-| `app` | egui/eframe interface, workflows, worker threads |
-| `audio-engine` | CPAL capture, FFT, RTA, weighting, calibration |
-| `measurement` | sessions, quality checks, response normalisation |
-| `target-curves` | targets, interpolation, CSV, validation |
-| `geq` | 31-band WING GEQ model, quantisation, response |
-| `optimizer` | constrained AutoEQ solver and safety limits |
-| `wing-controller` | libwing transport, discovery, GEQ/oscillator access |
-| `storage` | atomic local persistence |
-
-The UI never performs console or audio I/O directly. Audio and WING work run on
-dedicated worker threads so a silent console or stalled device cannot freeze the
-interface.
+The physical-console acceptance plan, including read-only, oscillator,
+measurement, GEQ, write and acoustic passes, is in
+[docs/testing.md](docs/testing.md). Known issues and remaining work are tracked
+in [DEVELOPMENT.md](DEVELOPMENT.md).
 
 ## Documentation
 
 - [DEVELOPMENT.md](DEVELOPMENT.md) — milestones, verified results, remaining
-  work, known issues.
-- [docs/migration.md](docs/migration.md) — what moved from the C++ RTA, what was
-  redesigned, and what was deliberately left out.
-- [docs/geq-model.md](docs/geq-model.md) — GEQ protocol facts, filter model and
-  experimental validation procedure.
+  work and known issues.
+- [docs/testing.md](docs/testing.md) — automated tests, fixtures and the
+  physical-console acceptance plan.
 - [docs/wing-integration.md](docs/wing-integration.md) — libwing usage, node
-  paths, write transaction, safety gates.
-- [docs/testing.md](docs/testing.md) — automated tests, fixture generation and
-  the physical-console acceptance plan.
-- [docs/release.md](docs/release.md) — Developer ID signing, notarization,
-  Gatekeeper verification and ad-hoc fallback.
+  paths, the write transaction and safety gates.
+- [docs/geq-model.md](docs/geq-model.md) — GEQ protocol facts, filter model and
+  validation procedure.
+- [docs/migration.md](docs/migration.md) — what moved from the C++ RTA and what
+  was redesigned.
+- [docs/release.md](docs/release.md) — Developer ID signing, notarisation and
+  Gatekeeper verification.
 
 ## License
 

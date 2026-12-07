@@ -497,11 +497,12 @@ pub(crate) fn geq_strip(ui: &mut egui::Ui, current: &GeqState, proposed: &GeqSta
         ],
         Stroke::new(1.0, Color32::from_rgb(60, 69, 82)),
     );
-    let width = (rect.width() - 16.0) / BAND_COUNT as f32;
-    for i in 0..BAND_COUNT {
-        let x = rect.left() + 8.0 + width * (i as f32 + 0.5);
+    let active = current.kind.band_indices();
+    let width = (rect.width() - 16.0) / active.len().max(1) as f32;
+    for (pos, &i) in active.iter().enumerate() {
+        let x = rect.left() + 8.0 + width * (pos as f32 + 0.5);
         let bar_w = (width * 0.32).max(1.5);
-        let scale = (rect.height() / 2.0 - 8.0) / 15.0;
+        let scale = (rect.height() / 2.0 - 8.0) / current.kind.max_gain_db() as f32;
         let cur = (current.gains_db[i] as f32 * scale).clamp(-40.0, 40.0);
         let prop = (proposed.gains_db[i] as f32 * scale).clamp(-40.0, 40.0);
         painter.rect_filled(
@@ -524,7 +525,7 @@ pub(crate) fn geq_strip(ui: &mut egui::Ui, current: &GeqState, proposed: &GeqSta
                 Color32::from_rgb(60, 70, 82)
             },
         );
-        if i % 5 == 0 {
+        if pos % 5 == 0 {
             painter.text(
                 egui::Pos2::new(x, rect.bottom() - 2.0),
                 egui::Align2::CENTER_BOTTOM,

@@ -215,7 +215,13 @@ impl AutoEqApp {
                     .size(11.0)
                     .color(MUTED),
             );
-            if ui.small_button("Edit target…").clicked() {
+            if ui
+                .add_enabled(
+                    !self.run_active(),
+                    egui::Button::new("Edit target…").small(),
+                )
+                .clicked()
+            {
                 self.target_editor_open = true;
             }
         });
@@ -304,7 +310,7 @@ impl AutoEqApp {
                                 ui.label(RichText::new("Proposed").size(10.0).color(MUTED));
                                 ui.label(RichText::new("Δ").size(10.0).color(MUTED));
                                 ui.end_row();
-                                for i in 0..BAND_COUNT {
+                                for &i in current.kind.band_indices() {
                                     let delta = proposal.delta_db[i];
                                     if delta.abs() < 0.125 {
                                         continue;
@@ -366,7 +372,8 @@ impl AutoEqApp {
                     }
                     ui.label(
                         RichText::new(format!(
-                            "Builds all 31 bands from this measurement toward {goal}."
+                            "Builds all {} bands from this measurement toward {goal}.",
+                            self.correction_band_count()
                         ))
                         .size(11.0)
                         .color(MUTED),

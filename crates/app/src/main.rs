@@ -1,4 +1,4 @@
-//! WING AutoEQ — native macOS measurement and automatic 31-band GEQ alignment.
+//! WING AutoEQ — native macOS measurement and automatic GEQ / PIA 560 alignment.
 //!
 //! The app is deliberately split into three contexts:
 //! * the UI thread owns state and never performs console or capture I/O;
@@ -24,27 +24,36 @@ use audio_engine::{
 };
 use eframe::egui;
 use egui::Color32;
-use geq::{band_label, GeqModel, GeqState, BAND_COUNT};
+use geq::{band_label, GeqModel, GeqState};
 use measurement::{
     FrequencyResponse, MeasurementConfig, MeasurementResult, MeasurementSession, MicCalibration,
     QualityIssue, QualityReport, ResponsePoint,
 };
 use optimizer::{optimize, EqProposal, OptimizerConfig};
 use storage::{
-    AppSettings, GeqSnapshot, MeasurementSource, SavedCurve, SavedMeasurement, SavedResult, Storage,
+    AppSettings, GeqSnapshot, MeasurementSource, PairSide, SavedCurve, SavedMeasurement,
+    SavedResult, SpeakerProfile, Storage,
 };
 use target_curves::{TargetCurve, TargetPoint};
 use wing_controller::{
     ConsoleIdentity, Destination, DiscoveredConsole, GeqSlot, GeqWriteReceipt, InsertInfo,
-    InsertPoint, OscillatorState, RtaConfig, RtaFrame, StripInfo,
+    InsertPoint, OscillatorState, RtaConfig, RtaFrame, StripInfo, StripKind,
 };
 
 use audio_service::{AudioCommand, AudioDiagnostic, AudioEvent, AudioService, CapturePermission};
 use measurement_binding::MeasurementBinding;
 use mic_permission::MicPermission;
-use wing_service::{BalanceResult, OscillatorConfig, WingCommand, WingEvent, WingService};
+use wing_service::{
+    match_check, pair_trim_plans, BalanceResult, OscillatorConfig, PairTrimPlan, SideBinding,
+    TrimMatchKind, WingCommand, WingEvent, WingService, GAIN_MAX_DB, GAIN_MIN_DB,
+    GAIN_WINDOW_HIGH_DB, GAIN_WINDOW_LOW_DB, PAIR_LEVEL_TOLERANCE_DB, RESPONSE_AVG_TOLERANCE_DB,
+    RESPONSE_WORST_TOLERANCE_DB,
+};
 
 const BG: Color32 = Color32::from_rgb(8, 10, 13);
+/// Pseudo FX slot for the destination's built-in PIA 560 EQ. The controller
+/// routes slot 0 through the bus/matrix/main EQ instead of `/fx/0`.
+pub(crate) const PIA_SLOT: u8 = 0;
 const PANEL: Color32 = Color32::from_rgb(15, 19, 24);
 const PANEL_ALT: Color32 = Color32::from_rgb(22, 27, 33);
 const BORDER: Color32 = Color32::from_rgb(40, 48, 58);
@@ -80,6 +89,7 @@ enum MeasureState {
     AwaitingSignal {
         started: Instant,
         routed: Vec<u8>,
+        gain_steps: u8,
     },
     Capturing {
         session: Box<MeasurementSession>,
@@ -93,11 +103,21 @@ impl MeasureState {
     }
 }
 
+fn next_measurement_gain(gain_db: f64) -> Option<f64> {
+    (gain_db.is_finite() && gain_db < GAIN_MAX_DB).then(|| (gain_db + 3.0).min(GAIN_MAX_DB))
+}
+
+fn next_measurement_gain_down(gain_db: f64) -> Option<f64> {
+    (gain_db.is_finite() && gain_db > GAIN_MIN_DB).then(|| (gain_db - 3.0).max(GAIN_MIN_DB))
+}
+
 #[derive(Clone)]
 enum Confirm {
     StartMeasurement,
     AutoTune,
     Balance,
+    RetryConfirmation,
+    PairTrim(PairTrimPlan),
     MainBalance(f64),
     StartOscillator,
     ApplyEq,
@@ -109,6 +129,73 @@ enum Confirm {
         note: String,
     },
     DeleteSnapshot(String),
+}
+
+/// One center-match cycle. Keeping the transition methods here makes it hard
+/// for a new measurement, trim write or failure to leave a stale plan or a
+/// confirmation armed.
+#[derive(Default)]
+struct CenterMatch {
+    baseline: Option<BalanceResult>,
+    confirmation: Option<BalanceResult>,
+    applied: Option<PairTrimPlan>,
+    awaiting_confirmation: bool,
+    pending_trim: Option<PairTrimPlan>,
+}
+
+impl CenterMatch {
+    fn clear(&mut self) {
+        *self = Self::default();
+    }
+
+    fn record_baseline(&mut self, result: BalanceResult) {
+        self.baseline = Some(result);
+        self.confirmation = None;
+        self.applied = None;
+        self.awaiting_confirmation = false;
+        self.pending_trim = None;
+    }
+
+    fn record_confirmation(&mut self, result: BalanceResult) {
+        self.confirmation = Some(result);
+        self.awaiting_confirmation = false;
+        self.pending_trim = None;
+    }
+
+    fn queue_trim(&mut self, baseline: Option<BalanceResult>, plan: PairTrimPlan) {
+        // Keep the original pre-trim sweep when iterating; a second trim must
+        // still be compared with where the match started, not the intermediate
+        // confirmation.
+        if self.baseline.is_none() {
+            if let Some(baseline) = baseline {
+                self.baseline = Some(baseline);
+            }
+        }
+        self.awaiting_confirmation = false;
+        self.pending_trim = Some(plan);
+    }
+
+    fn trim_applied(&mut self, plan: PairTrimPlan) {
+        self.pending_trim = None;
+        self.applied = Some(plan);
+        self.awaiting_confirmation = true;
+        self.confirmation = None;
+    }
+
+    fn trim_failed(&mut self) {
+        self.pending_trim = None;
+        self.awaiting_confirmation = false;
+    }
+
+    fn arm_retry(&mut self) -> Option<BalanceResult> {
+        self.awaiting_confirmation = true;
+        self.confirmation.take()
+    }
+
+    fn cancel_retry(&mut self, previous: Option<BalanceResult>) {
+        self.awaiting_confirmation = false;
+        self.confirmation = previous;
+    }
 }
 
 struct AutoEqApp {
@@ -148,16 +235,32 @@ struct AutoEqApp {
     geq_current: Option<GeqState>,
     destination_verified: Option<InsertInfo>,
     oscillator: Option<OscillatorState>,
+    /// Both console oscillators, read on connect so the UI can show a signal
+    /// that would contaminate a measurement even when it is not the selected
+    /// test source.
+    oscillators: [Option<OscillatorState>; 2],
     routed_channels: Vec<u8>,
     osc_started: bool,
     rta_frame: Option<RtaFrame>,
     rta_last_seen: Option<Instant>,
     rta_error: Option<String>,
+    /// Input channel the live meter subscription is actually using. The
+    /// setting may run ahead of this until the user applies the new input.
+    rta_channel_applied: u8,
     last_rta_poll: Instant,
+    last_rta_restart: Instant,
     last_rta_config_check: Instant,
     rta_config_before: Option<RtaConfig>,
+    /// RTA configuration captured by a center sweep. Unlike a normal
+    /// measurement, the sweep restores it in the worker; keeping a copy lets a
+    /// lost connection or quit queue the restore instead of leaving the console
+    /// pointed at the measurement input.
+    center_rta_before: Option<RtaConfig>,
+    center_gain_before: Option<f64>,
     late_prepare_restore: Option<RtaConfig>,
     input_gain: Option<f64>,
+    measurement_gain_before: Option<f64>,
+    measurement_gain_pending: bool,
 
     measure_state: MeasureState,
     measurement: Option<MeasurementResult>,
@@ -191,6 +294,11 @@ struct AutoEqApp {
     next_auto_id: u64,
     balance_result: Option<BalanceResult>,
     balance_running: bool,
+    center_match: CenterMatch,
+    /// Speaker side whose noise is currently panned hard at the console.
+    /// Confirmed by the worker; a pending request leaves this unchanged.
+    solo_side: Option<PairSide>,
+    solo_pending: bool,
 }
 
 fn main() -> eframe::Result<()> {
@@ -326,6 +434,7 @@ impl AutoEqApp {
             Some(s) => s.load_settings().unwrap_or_default(),
             None => AppSettings::default(),
         };
+        let initial_mic_channel = settings.mic_channel;
         let mut app = Self {
             tab: Tab::Start,
             setup_step: 0,
@@ -361,16 +470,23 @@ impl AutoEqApp {
             geq_current: None,
             destination_verified: None,
             oscillator: None,
+            oscillators: [None, None],
             routed_channels: Vec::new(),
             osc_started: false,
             rta_frame: None,
             rta_last_seen: None,
             rta_error: None,
+            rta_channel_applied: initial_mic_channel,
             last_rta_poll: Instant::now(),
+            last_rta_restart: Instant::now(),
             last_rta_config_check: Instant::now(),
             rta_config_before: None,
+            center_rta_before: None,
+            center_gain_before: None,
             late_prepare_restore: None,
             input_gain: None,
+            measurement_gain_before: None,
+            measurement_gain_pending: false,
             measure_state: MeasureState::Idle,
             measurement: None,
             measurement_usable: false,
@@ -400,6 +516,9 @@ impl AutoEqApp {
             next_auto_id: 1,
             balance_result: None,
             balance_running: false,
+            center_match: CenterMatch::default(),
+            solo_side: None,
+            solo_pending: false,
         };
         app.insert_point = app.settings.insert_point;
         app.destination = app.settings.destination;
@@ -561,19 +680,65 @@ impl AutoEqApp {
         self.settings.measurement_source == MeasurementSource::WingNetwork
     }
 
+    fn live_other_oscillator(&self) -> Option<&OscillatorState> {
+        self.oscillators
+            .iter()
+            .flatten()
+            .find(|state| state.index != self.settings.oscillator_index && !state.muted)
+    }
+
     fn use_wireless_rta(&mut self) {
+        if self.run_active() {
+            self.error("Stop the current measurement before changing the input source.");
+            return;
+        }
         self.settings.measurement_source = MeasurementSource::WingNetwork;
         self.persist_settings();
-        if self.identity.is_some() {
-            self.wing
-                .send(WingCommand::SetRtaChannel(self.settings.mic_channel));
+        if self.restart_rta_stream() {
+            self.ok("Wireless WING RTA selected.");
         }
-        self.ok("Wireless WING RTA selected.");
+    }
+
+    /// Restart the meter subscription without touching console control. Safe
+    /// to call on a channel change or after a meter-stream error.
+    fn restart_rta_stream(&mut self) -> bool {
+        if self.run_active() {
+            self.error("Stop the current measurement before changing the WING input.");
+            return false;
+        }
+        let channel = self.settings.mic_channel;
+        if self.identity.is_none() {
+            self.rta_channel_applied = channel;
+            return true;
+        }
+        // Apply/Retry must not churn connections when the stream is already
+        // healthy on this channel. A stalled stream has no live frame, and a
+        // failed one has an error, so both still restart here.
+        if self.rta_channel_applied == channel && self.rta_error.is_none() && self.rta_live() {
+            return true;
+        }
+        // A retry that fails immediately can otherwise stack meter sessions;
+        // the replaced thread may stay alive until its meter read times out.
+        if self.rta_channel_applied == channel
+            && self.last_rta_restart.elapsed() < Duration::from_secs(2)
+        {
+            return false;
+        }
+        self.rta_error = None;
+        self.rta_frame = None;
+        self.rta_last_seen = None;
+        self.rta_channel_applied = channel;
+        self.last_rta_restart = Instant::now();
+        self.wing.send(WingCommand::SetRtaChannel(channel));
+        self.ok("Restarting the WING RTA stream…");
+        true
     }
 
     fn input_ready(&self) -> bool {
         if self.wants_rta() {
-            self.identity.is_some() && self.rta_live()
+            self.identity.is_some()
+                && self.rta_live()
+                && self.rta_channel_applied == self.settings.mic_channel
         } else {
             self.audio_status.running
         }
@@ -608,12 +773,88 @@ impl AutoEqApp {
         let mut message: Option<(String, bool)> = None;
 
         let next = match state {
-            MeasureState::AwaitingSignal { started, routed } => {
+            MeasureState::AwaitingSignal {
+                started,
+                routed,
+                mut gain_steps,
+            } => {
                 // The RTA source change and the console's slow detector need a
                 // moment to settle before the first frame is representative.
-                if started.elapsed() < Duration::from_millis(900) {
-                    MeasureState::AwaitingSignal { started, routed }
-                } else if frame.input_db > -60.0 {
+                if self.measurement_gain_pending {
+                    if started.elapsed() > Duration::from_secs(6) {
+                        stop_noise = true;
+                        message = Some((
+                            "The WING did not confirm the reference-mic preamp change. The \
+                             measurement was stopped."
+                                .into(),
+                            true,
+                        ));
+                        MeasureState::Idle
+                    } else {
+                        MeasureState::AwaitingSignal {
+                            started,
+                            routed,
+                            gain_steps,
+                        }
+                    }
+                } else if started.elapsed() < Duration::from_millis(900) {
+                    MeasureState::AwaitingSignal {
+                        started,
+                        routed,
+                        gain_steps,
+                    }
+                } else if frame.input_db > GAIN_WINDOW_HIGH_DB {
+                    if self.lower_measurement_gain(&mut gain_steps) {
+                        MeasureState::AwaitingSignal {
+                            started: Instant::now(),
+                            routed,
+                            gain_steps,
+                        }
+                    } else {
+                        stop_noise = true;
+                        message = Some((
+                            "The reference mic is still too hot with the preamp at minimum. \
+                             Lower the oscillator level or use a pad, then measure again."
+                                .into(),
+                            true,
+                        ));
+                        MeasureState::Idle
+                    }
+                } else if frame.input_db < GAIN_WINDOW_LOW_DB {
+                    if self.raise_measurement_gain(&mut gain_steps) {
+                        MeasureState::AwaitingSignal {
+                            started: Instant::now(),
+                            routed,
+                            gain_steps,
+                        }
+                    } else if frame.input_db >= -60.0 {
+                        match MeasurementSession::new(self.measurement_config(), None, now_epoch())
+                        {
+                            Ok(session) => {
+                                self.ok("WING RTA signal acquired; measurement started.");
+                                MeasureState::Capturing {
+                                    session: Box::new(session),
+                                    started: Instant::now(),
+                                }
+                            }
+                            Err(e) => {
+                                stop_noise = true;
+                                message = Some((format!("Could not start measurement: {e}"), true));
+                                MeasureState::Idle
+                            }
+                        }
+                    } else {
+                        stop_noise = true;
+                        message = Some((
+                            "No signal appeared in the WING RTA after raising the reference-mic \
+                             preamp. Check the mic input channel, phantom power, RTA source lock \
+                             and oscillator routing."
+                                .into(),
+                            true,
+                        ));
+                        MeasureState::Idle
+                    }
+                } else {
                     match MeasurementSession::new(self.measurement_config(), None, now_epoch()) {
                         Ok(session) => {
                             self.ok("WING RTA signal acquired; measurement started.");
@@ -628,17 +869,6 @@ impl AutoEqApp {
                             MeasureState::Idle
                         }
                     }
-                } else if started.elapsed() > Duration::from_secs(8) {
-                    stop_noise = true;
-                    message = Some((
-                        "No signal appeared in the WING RTA. Check the mic input channel, \
-                         preamp gain, RTA source lock and oscillator routing."
-                            .into(),
-                        true,
-                    ));
-                    MeasureState::Idle
-                } else {
-                    MeasureState::AwaitingSignal { started, routed }
                 }
             }
             MeasureState::Capturing {
@@ -667,6 +897,9 @@ impl AutoEqApp {
         };
         self.measure_state = next;
         if stop_noise {
+            if finished.is_none() && message.is_some() {
+                self.restore_measurement_gain();
+            }
             let index = self.settings.oscillator_index;
             self.wing.send(WingCommand::StopOscillator(index));
             self.wing.send(WingCommand::EnableWrites(false));
@@ -746,19 +979,110 @@ impl AutoEqApp {
         let mut message: Option<(String, bool)> = None;
 
         let next = match state {
-            MeasureState::AwaitingSignal { started, routed } => {
-                if frame.clipped {
-                    if started.elapsed() > Duration::from_secs(8) {
+            MeasureState::AwaitingSignal {
+                started,
+                routed,
+                mut gain_steps,
+            } => {
+                if self.measurement_gain_pending {
+                    if started.elapsed() > Duration::from_secs(6) {
                         stop_oscillator = true;
                         message = Some((
-                            "The input clipped while waiting for a clean signal. Lower the preamp \
-                             gain and try again."
+                            "The WING did not confirm the reference-mic preamp change. The \
+                             measurement was stopped."
                                 .into(),
                             true,
                         ));
                         MeasureState::Idle
                     } else {
-                        MeasureState::AwaitingSignal { started, routed }
+                        MeasureState::AwaitingSignal {
+                            started,
+                            routed,
+                            gain_steps,
+                        }
+                    }
+                } else if frame.clipped {
+                    if self.lower_measurement_gain(&mut gain_steps) {
+                        MeasureState::AwaitingSignal {
+                            started: Instant::now(),
+                            routed,
+                            gain_steps,
+                        }
+                    } else if started.elapsed() > Duration::from_secs(8) {
+                        stop_oscillator = true;
+                        message = Some((
+                            "The input still clips with the reference-mic preamp at minimum. Lower \
+                             the oscillator level or use a pad, then measure again."
+                                .into(),
+                            true,
+                        ));
+                        MeasureState::Idle
+                    } else {
+                        MeasureState::AwaitingSignal {
+                            started,
+                            routed,
+                            gain_steps,
+                        }
+                    }
+                } else if self.last_level_db > GAIN_WINDOW_HIGH_DB {
+                    if self.lower_measurement_gain(&mut gain_steps) {
+                        MeasureState::AwaitingSignal {
+                            started: Instant::now(),
+                            routed,
+                            gain_steps,
+                        }
+                    } else {
+                        stop_oscillator = true;
+                        message = Some((
+                            "The input is still too hot with the reference-mic preamp at minimum. \
+                             Lower the oscillator level or use a pad, then measure again."
+                                .into(),
+                            true,
+                        ));
+                        MeasureState::Idle
+                    }
+                } else if self.last_level_db < GAIN_WINDOW_LOW_DB {
+                    if self.raise_measurement_gain(&mut gain_steps) {
+                        MeasureState::AwaitingSignal {
+                            started: Instant::now(),
+                            routed,
+                            gain_steps,
+                        }
+                    } else if self.last_level_db > -50.0 {
+                        match MeasurementSession::new(
+                            self.measurement_config(),
+                            self.calibration.as_ref().map(|c| c.name.clone()),
+                            now_epoch(),
+                        ) {
+                            Ok(session) => {
+                                self.ok("Signal acquired; measurement started.");
+                                MeasureState::Capturing {
+                                    session: Box::new(session),
+                                    started: Instant::now(),
+                                }
+                            }
+                            Err(e) => {
+                                stop_oscillator = true;
+                                message = Some((format!("Could not start measurement: {e}"), true));
+                                MeasureState::Idle
+                            }
+                        }
+                    } else if started.elapsed() > Duration::from_secs(8) {
+                        stop_oscillator = true;
+                        message = Some((
+                            "No signal reached the microphone after raising the reference-mic \
+                             preamp. Check the WING USB input, the selected USB channel, the WING \
+                             input routing and phantom power."
+                                .into(),
+                            true,
+                        ));
+                        MeasureState::Idle
+                    } else {
+                        MeasureState::AwaitingSignal {
+                            started,
+                            routed,
+                            gain_steps,
+                        }
                     }
                 } else if self.last_level_db > -50.0 {
                     match MeasurementSession::new(
@@ -789,7 +1113,11 @@ impl AutoEqApp {
                     ));
                     MeasureState::Idle
                 } else {
-                    MeasureState::AwaitingSignal { started, routed }
+                    MeasureState::AwaitingSignal {
+                        started,
+                        routed,
+                        gain_steps,
+                    }
                 }
             }
             MeasureState::Capturing {
@@ -815,6 +1143,9 @@ impl AutoEqApp {
         };
         self.measure_state = next;
         if stop_oscillator {
+            if finished.is_none() && message.is_some() {
+                self.restore_measurement_gain();
+            }
             let index = self.settings.oscillator_index;
             self.wing.send(WingCommand::StopOscillator(index));
             self.wing.send(WingCommand::EnableWrites(false));
@@ -828,6 +1159,9 @@ impl AutoEqApp {
     }
 
     fn finish_session(&mut self, session: MeasurementSession) {
+        // A completed measurement keeps the normalized preamp setting.
+        self.measurement_gain_before = None;
+        self.measurement_gain_pending = false;
         match session.finalize() {
             Ok(result) => {
                 self.measurement_usable = result.usable(self.allow_loopback);
@@ -876,6 +1210,7 @@ impl AutoEqApp {
 
     fn abort_measurement(&mut self, reason: String) {
         self.measure_state = MeasureState::Idle;
+        self.restore_measurement_gain();
         let index = self.settings.oscillator_index;
         self.wing.send(WingCommand::StopOscillator(index));
         self.wing.send(WingCommand::EnableWrites(false));
@@ -921,32 +1256,71 @@ impl AutoEqApp {
                 ));
                 self.identity = Some(identity);
                 self.last_connection_check = Instant::now();
+                self.oscillators = [None, None];
                 self.inventory.clear();
                 self.geq_slots.clear();
                 self.geq_current = None;
-                self.wing.send(WingCommand::RefreshInventory);
-                self.wing.send(WingCommand::ListGeqSlots);
+                self.destination_verified = None;
+                self.solo_side = None;
+                self.solo_pending = false;
+                self.clear_pair_match();
+                self.balance_result = None;
+                self.rta_frame = None;
+                self.rta_last_seen = None;
+                self.rta_error = None;
+                self.last_rta_poll = Instant::now();
+                // Start the meter connection first; the inventory scan can
+                // take a while and the RTA should not wait behind it.
                 self.wing
                     .send(WingCommand::SetRtaChannel(self.settings.mic_channel));
+                self.rta_channel_applied = self.settings.mic_channel;
+                self.wing.send(WingCommand::RefreshInventory);
+                self.wing.send(WingCommand::ListGeqSlots);
                 self.wing.send(WingCommand::ReadOscillatorRouting);
-                if let Some(config) = self.rta_config_before.take() {
+                self.wing.send(WingCommand::ReadOscillator(1));
+                self.wing.send(WingCommand::ReadOscillator(2));
+                let interrupted_rta = self
+                    .rta_config_before
+                    .take()
+                    .or_else(|| self.center_rta_before.take());
+                let interrupted_gain = self
+                    .center_gain_before
+                    .take()
+                    .or_else(|| self.measurement_gain_before.take());
+                if interrupted_rta.is_some() || interrupted_gain.is_some() {
                     // A measurement was interrupted by a connection loss. Put
-                    // the console RTA back before doing anything else.
+                    // the console back before doing anything else.
                     self.ensure_writes();
-                    self.wing.send(WingCommand::RestoreRta(config));
+                    if let Some(gain) = interrupted_gain {
+                        self.wing.send(WingCommand::SetInputGain {
+                            channel: self.settings.mic_channel,
+                            gain_db: gain,
+                        });
+                    }
+                    if let Some(config) = interrupted_rta {
+                        self.wing.send(WingCommand::RestoreRta(config));
+                    }
                     self.wing.send(WingCommand::EnableWrites(false));
                 }
             }
             WingEvent::Disconnected => {
                 let measuring = self.measure_state.active();
+                let balancing = self.balance_running;
                 let was_auto = self.auto_active();
                 self.identity = None;
+                self.oscillators = [None, None];
                 self.inventory.clear();
                 self.geq_slots.clear();
                 self.geq_current = None;
                 self.destination_verified = None;
+                self.solo_side = None;
+                self.solo_pending = false;
+                self.clear_pair_match();
+                self.balance_result = None;
+                self.balance_running = false;
                 self.measure_state = MeasureState::Idle;
                 self.osc_started = false;
+                self.measurement_gain_pending = false;
                 self.rta_frame = None;
                 self.rta_last_seen = None;
                 self.rta_error = None;
@@ -955,10 +1329,10 @@ impl AutoEqApp {
                     self.auto_fail(
                         "The WING disconnected during the automatic tune. The run stopped.".into(),
                     );
-                } else if measuring {
+                } else if measuring || balancing {
                     self.error(
-                        "WING connection lost. The measurement was discarded and the oscillator \
-                         stop was requested.",
+                        "WING connection lost. The active measurement was discarded and the \
+                         oscillator stop was requested.",
                     );
                 } else {
                     self.ok("Disconnected from the WING.");
@@ -966,47 +1340,73 @@ impl AutoEqApp {
             }
             WingEvent::Inventory(list) => {
                 self.inventory = list;
-                if self.destination.is_none() {
-                    self.destination = self
-                        .inventory
-                        .iter()
-                        .find(|s| s.post.fx.is_some())
-                        .or_else(|| self.inventory.first())
-                        .map(|s| s.destination);
+                // A refresh requested before a run started can land mid-run.
+                // Never clear the active run's target binding from under it.
+                if self.run_active() {
+                    return;
+                }
+                // Never guess a target: the app can write a GEQ, so the strip
+                // it will correct must be an explicit choice. If the saved
+                // target is not on this console, clear the whole binding.
+                if let Some(dest) = self.destination {
+                    if !self.inventory.iter().any(|s| s.destination == dest) {
+                        self.destination = None;
+                        self.geq_slot = None;
+                        self.geq_current = None;
+                        self.destination_verified = None;
+                        self.settings.destination = None;
+                        self.settings.fx_slot = None;
+                        self.save_active_speaker_profile();
+                        self.persist_settings();
+                    }
                 }
             }
             WingEvent::GeqSlots(slots) => {
                 self.geq_slots = slots;
-                if self.geq_slot.is_none() {
-                    if let Some(dest) = self.destination {
-                        if let Some(info) = self.destination_info(dest) {
-                            let insert = if self.insert_point == InsertPoint::Pre {
-                                &info.pre
-                            } else {
-                                &info.post
-                            };
-                            if let Some(slot) = insert.fx {
-                                self.geq_slot = Some(slot);
-                            }
-                        }
-                    }
-                    if self.geq_slot.is_none() {
-                        self.geq_slot = self.geq_slots.first().map(|s| s.slot);
-                    }
+                if self.run_active() {
+                    return;
                 }
+                // Loading the slot list must not read a slot the user has not
+                // chosen yet. FX inserts commonly hold compressors or other
+                // effects, so a guessed slot produces a misleading read error.
                 if let Some(slot) = self.geq_slot {
-                    self.wing.send(WingCommand::ReadGeq(slot));
+                    if slot != PIA_SLOT && !self.geq_slots.iter().any(|s| s.slot == slot) {
+                        self.geq_slot = None;
+                        self.geq_current = None;
+                        self.destination_verified = None;
+                        self.settings.fx_slot = None;
+                        self.save_active_speaker_profile();
+                        self.persist_settings();
+                    }
                 }
             }
-            WingEvent::GeqRead { slot, result } => match result {
-                Ok(state) => {
-                    self.geq_current = Some(state);
-                    self.geq_slot = Some(slot);
-                    self.settings.fx_slot = Some(slot);
-                    self.destination_verified = None;
+            WingEvent::GeqRead {
+                slot,
+                destination,
+                result,
+            } => {
+                if self.run_active() {
+                    return;
                 }
-                Err(e) => self.error(format!("Could not read FX{slot} GEQ: {e}")),
-            },
+                // A slow read must not overwrite a newer target selection.
+                if self.geq_slot == Some(slot) && self.destination == Some(destination) {
+                    match result {
+                        Ok(state) => {
+                            self.geq_current = Some(state);
+                            self.settings.fx_slot = Some(slot);
+                            self.destination_verified = None;
+                        }
+                        Err(e) => self.error(format!(
+                            "Could not read {}: {e}",
+                            if slot == PIA_SLOT {
+                                "the built-in PIA 560 EQ".to_string()
+                            } else {
+                                format!("FX{slot} GEQ")
+                            }
+                        )),
+                    }
+                }
+            }
             WingEvent::DestinationVerified(result) => match result {
                 Ok(info) => {
                     self.destination_verified = Some(info);
@@ -1016,18 +1416,27 @@ impl AutoEqApp {
             },
             WingEvent::Oscillator(result) => match result {
                 Ok(state) => {
-                    let was_started = self.osc_started;
-                    self.osc_started = !state.muted;
-                    if state.muted {
-                        self.routed_channels.clear();
-                        self.wing.send(WingCommand::EnableWrites(false));
+                    let index = state.index.saturating_sub(1) as usize;
+                    if index < self.oscillators.len() {
+                        self.oscillators[index] = Some(state.clone());
                     }
-                    if was_started && state.muted && self.measure_state.active() {
-                        self.abort_measurement(
-                            "The oscillator was muted before the measurement completed.".into(),
-                        );
+                    // Only the oscillator the app drives controls the run
+                    // state. Reading the other one is a preflight check and
+                    // must not stop a measurement or clear its routing.
+                    if state.index == self.settings.oscillator_index {
+                        let was_started = self.osc_started;
+                        self.osc_started = !state.muted;
+                        if state.muted {
+                            self.routed_channels.clear();
+                            self.wing.send(WingCommand::EnableWrites(false));
+                        }
+                        if was_started && state.muted && self.measure_state.active() {
+                            self.abort_measurement(
+                                "The oscillator was muted before the measurement completed.".into(),
+                            );
+                        }
+                        self.oscillator = Some(state);
                     }
-                    self.oscillator = Some(state);
                 }
                 Err(e) => {
                     self.wing.send(WingCommand::EnableWrites(false));
@@ -1057,6 +1466,12 @@ impl AutoEqApp {
                 Err(e) => self.error(format!("Could not read oscillator routing: {e}")),
             },
             WingEvent::RtaFrame(frame) => {
+                // A ReadRta queued before a channel change can arrive after
+                // the new channel was applied. Only the subscription's own
+                // channel may update the live frame.
+                if frame.channel != self.rta_channel_applied {
+                    return;
+                }
                 self.rta_last_seen = Some(Instant::now());
                 self.rta_error = None;
                 self.rta_frame = Some(frame.clone());
@@ -1095,35 +1510,207 @@ impl AutoEqApp {
                 )),
             },
             WingEvent::InputGain(result) => match result {
-                Ok(gain) => self.input_gain = Some(gain),
-                Err(e) => self.error(format!("Could not read the WING input gain: {e}")),
+                Ok(gain) => {
+                    self.input_gain = Some(gain);
+                    self.measurement_gain_pending = false;
+                }
+                Err(e) => {
+                    self.measurement_gain_pending = false;
+                    let message = format!("Could not read or set the WING input gain: {e}");
+                    if self.measure_state.active() {
+                        self.abort_measurement(message);
+                    } else {
+                        self.error(message);
+                    }
+                }
             },
             WingEvent::AutoPrepared { run_id, result } => self.auto_prepared(run_id, result),
+            WingEvent::BalancePrepared { previous_rta } => {
+                self.center_rta_before = previous_rta;
+            }
+            WingEvent::BalanceGainPrepared { previous_gain } => {
+                self.center_gain_before = previous_gain;
+            }
+            WingEvent::BalanceRtaRestored(restored) => {
+                if restored {
+                    self.center_rta_before = None;
+                }
+            }
+            WingEvent::BalanceGainRestored(restored) => {
+                if restored {
+                    self.center_gain_before = None;
+                }
+            }
             WingEvent::BalanceMeasured(result) => {
                 self.balance_running = false;
                 self.wing.send(WingCommand::EnableWrites(false));
+                let confirming = self.center_match.awaiting_confirmation;
                 match result {
                     Ok(balance) => {
+                        // The worker restored the console RTA in its cleanup.
+                        self.center_rta_before = None;
+                        self.center_gain_before = None;
+                        if let Some(gain) = balance.input_gain_db {
+                            self.input_gain = Some(gain);
+                        }
                         let difference = balance.difference_db();
-                        self.ok(if difference.abs() < 1.0 {
+                        let response = balance.response_match().map(|matched| {
                             format!(
-                                "Left/right balance is within {:.1} dB (left {:.1}, right {:.1}).",
-                                difference.abs(),
-                                balance.left_db,
-                                balance.right_db
-                            )
-                        } else {
-                            format!(
-                                "{} is {:.1} dB louder. Review the balance result below.",
-                                if difference > 0.0 { "Right" } else { "Left" },
-                                difference.abs()
+                                " Response differs {:.1} dB on average; largest {:.1} dB at {}.",
+                                matched.average_abs_db,
+                                matched.worst_abs_db,
+                                crate::plot::fmt_hz(matched.worst_frequency_hz)
                             )
                         });
+                        let message = if confirming {
+                            let check = self.center_match.baseline.as_ref().and_then(|baseline| {
+                                match_check(baseline, &balance, self.center_match.applied.as_ref())
+                            });
+                            let Some(check) = check else {
+                                self.balance_result = Some(balance);
+                                self.error(
+                                    "The confirmation could not prove that both sides ran through \
+                                     the same effects with the applied trim still in place. The \
+                                     pre-trim baseline and trim are kept; retry the confirmation.",
+                                );
+                                return;
+                            };
+                            self.center_match.record_confirmation(balance.clone());
+                            if check.passed {
+                                format!(
+                                    "Center match confirmed: level is {:.1} dB apart and the \
+                                     response differs by {:.1} dB on average.",
+                                    check.after_difference_db.abs(),
+                                    check.after_response.average_abs_db
+                                )
+                            } else {
+                                format!(
+                                    "Confirmation: level is {:.1} dB apart; response differs by \
+                                     {:.1} dB on average (worst {:.1} dB). Review the remaining \
+                                     mismatch below.",
+                                    check.after_difference_db.abs(),
+                                    check.after_response.average_abs_db,
+                                    check.after_response.worst_abs_db
+                                )
+                            }
+                        } else {
+                            self.center_match.record_baseline(balance.clone());
+                            let tolerance = if self.settings.stereo_pair {
+                                PAIR_LEVEL_TOLERANCE_DB
+                            } else {
+                                1.0
+                            };
+                            if difference.abs() <= tolerance {
+                                format!(
+                                    "Both sides are within {:.1} dB (left {:.1}, right {:.1}).{}",
+                                    difference.abs(),
+                                    balance.left_db,
+                                    balance.right_db,
+                                    response.clone().unwrap_or_default()
+                                )
+                            } else {
+                                format!(
+                                    "{} is {:.1} dB louder.{}",
+                                    if difference > 0.0 { "Right" } else { "Left" },
+                                    difference.abs(),
+                                    response.clone().unwrap_or_default()
+                                )
+                            }
+                        };
+                        let gain_note = balance
+                            .input_gain_db
+                            .map(|gain| format!(" Mic preamp: {gain:+.1} dB."))
+                            .unwrap_or_default();
                         self.balance_result = Some(balance);
+                        self.ok(format!("{message}{gain_note}"));
                     }
                     Err(e) => {
-                        self.error(format!("Balance check failed: {e}"));
-                        self.balance_result = None;
+                        if confirming {
+                            self.error(format!(
+                                "Confirmation failed: {e}. The pre-trim baseline is kept; retry the \
+                                 confirmation when the signal is stable."
+                            ));
+                        } else {
+                            self.clear_pair_match();
+                            self.balance_result = None;
+                            self.error(format!("Center match failed: {e}"));
+                        }
+                    }
+                }
+            }
+            WingEvent::GeqTrimApplied { side, result } => {
+                let plan = self.center_match.pending_trim.take();
+                self.wing.send(WingCommand::EnableWrites(false));
+                match result {
+                    Ok(state) => {
+                        let Some(plan) = plan.filter(|plan| plan.side == side) else {
+                            self.clear_pair_match();
+                            self.balance_result = None;
+                            self.error(
+                                "The console reported a trim write that no longer matches the \
+                                 center-match plan. Measure both sides again.",
+                            );
+                            return;
+                        };
+                        if (state.trim_db - plan.new_trim_db).abs() > 0.13 {
+                            self.clear_pair_match();
+                            self.balance_result = None;
+                            self.error(format!(
+                                "The {} trim read back as {:+.2} dB, not the requested {:+.2} dB. \
+                                 No confirmation pass will be armed.",
+                                side.label(),
+                                state.trim_db,
+                                plan.new_trim_db
+                            ));
+                            return;
+                        }
+                        if self.settings.pair_side == side {
+                            self.geq_current = Some(state);
+                        }
+                        // The trim changed the effect state the old room-EQ
+                        // proposal was generated from; do not leave an apply
+                        // button that is guaranteed to fail the stale check.
+                        self.proposal = None;
+                        self.proposal_expected = None;
+                        self.pending_result = None;
+                        // The last room-EQ receipt no longer describes the newest
+                        // console change; the pre-trim snapshot is the undo point.
+                        self.last_receipt = None;
+                        self.center_match.trim_applied(plan.clone());
+                        self.ok(format!(
+                            "{} trim written at {:+.2} dB. Run the confirmation sweep to check \
+                             level and response.",
+                            side.label(),
+                            plan.new_trim_db
+                        ));
+                    }
+                    Err(e) => {
+                        self.center_match.trim_failed();
+                        self.error(format!(
+                            "Could not write the {} GEQ trim: {e}",
+                            side.label()
+                        ));
+                    }
+                }
+            }
+            WingEvent::SoloSide(result) => {
+                self.solo_pending = false;
+                self.wing.send(WingCommand::EnableWrites(false));
+                match result {
+                    Ok(side) => {
+                        self.solo_side = side;
+                        match side {
+                            Some(side) => self.ok(format!(
+                                "{} speaker soloed. Tune this side, then choose Both before the \
+                                 center check.",
+                                side.label()
+                            )),
+                            None => self.ok("Speaker solo ended; the original pans were restored."),
+                        }
+                    }
+                    Err(e) => {
+                        self.solo_side = None;
+                        self.error(format!("Speaker solo failed: {e}"));
                     }
                 }
             }
@@ -1143,6 +1730,7 @@ impl AutoEqApp {
                 oscillator,
                 routed_channels,
                 rta_previous,
+                input_gain,
             } => {
                 if !matches!(self.measure_state, MeasureState::Starting) {
                     self.wing
@@ -1162,10 +1750,15 @@ impl AutoEqApp {
                 self.osc_started = true;
                 self.oscillator = Some(oscillator);
                 self.rta_config_before = rta_previous;
+                self.measurement_gain_before = input_gain;
+                if let Some(gain) = input_gain {
+                    self.input_gain = Some(gain);
+                }
                 self.late_prepare_restore = None;
                 self.measure_state = MeasureState::AwaitingSignal {
                     started: Instant::now(),
                     routed: self.routed_channels.clone(),
+                    gain_steps: 0,
                 };
                 self.ok("Oscillator running. Waiting for a stable signal…");
                 // The measurement itself is read-only; close the write window
@@ -1181,6 +1774,10 @@ impl AutoEqApp {
                         self.geq_current = Some(receipt.after.clone());
                         self.geq_slot = Some(receipt.slot);
                         self.last_receipt = Some(receipt);
+                        // Any GEQ write changes the state the center match was
+                        // measured through; a previous confirmation is stale.
+                        self.clear_pair_match();
+                        self.balance_result = None;
                         if kind.marks_proposal_applied() {
                             self.mark_result_applied();
                         } else {
@@ -1195,8 +1792,8 @@ impl AutoEqApp {
                     }
                     Err(e) => {
                         self.error(format!("GEQ write failed: {e}"));
-                        if let Some(slot) = self.geq_slot {
-                            self.wing.send(WingCommand::ReadGeq(slot));
+                        if let (Some(slot), Some(destination)) = (self.geq_slot, self.destination) {
+                            self.wing.send(WingCommand::ReadGeq { slot, destination });
                         }
                     }
                 }
@@ -1238,41 +1835,565 @@ impl AutoEqApp {
     }
 
     fn selected_insert<'a>(&self, info: &'a StripInfo) -> &'a InsertInfo {
-        if self.insert_point == InsertPoint::Pre {
-            &info.pre
+        insert_at(info, self.insert_point)
+    }
+
+    pub(crate) fn eq_slot_label(&self) -> String {
+        match self.geq_slot {
+            Some(PIA_SLOT) => "PIA 560".into(),
+            Some(slot) => format!("FX{slot}"),
+            None => "Not selected".into(),
+        }
+    }
+
+    pub(crate) fn correction_band_count(&self) -> usize {
+        if self.geq_slot == Some(PIA_SLOT) {
+            geq::PIA_BAND_COUNT
         } else {
-            &info.post
+            geq::BAND_COUNT
         }
     }
 
     fn set_destination(&mut self, dest: Destination) {
+        if self.run_active() {
+            self.error("Stop the current measurement before changing the target.");
+            return;
+        }
+        if self.destination != Some(dest) {
+            self.geq_current = None;
+            self.destination_verified = None;
+        }
         self.destination = Some(dest);
         self.destination_verified = None;
+        self.clear_pair_match();
+        self.balance_result = None;
         self.settings.destination = Some(dest);
-        if let Some(info) = self.destination_info(dest) {
-            if let Some(slot) = self.selected_insert(info).fx {
-                if self.geq_slots.iter().any(|s| s.slot == slot) {
-                    self.geq_slot = Some(slot);
-                    self.settings.fx_slot = Some(slot);
-                    self.wing.send(WingCommand::ReadGeq(slot));
-                }
-            }
+        // Select the GEQ already inserted on this target, but do not read it
+        // until the user asks. An insert may point at a non-GEQ effect, in
+        // which case there is no valid slot to preselect.
+        let keep_pia = self.geq_slot == Some(PIA_SLOT) && pia_destination_ok(dest);
+        let inserted = if keep_pia {
+            Some(PIA_SLOT)
+        } else {
+            self.destination_info(dest)
+                .and_then(|info| inserted_geq_slot(info, self.insert_point, &self.geq_slots))
+        };
+        if inserted != self.geq_slot {
+            self.geq_current = None;
         }
+        self.geq_slot = inserted;
+        self.settings.fx_slot = inserted;
+        self.save_active_speaker_profile();
         self.persist_settings();
     }
 
     fn set_geq_slot(&mut self, slot: u8) {
+        if self.run_active() {
+            self.error("Stop the current measurement before changing the GEQ slot.");
+            return;
+        }
+        if self.geq_slot != Some(slot) {
+            self.geq_current = None;
+            self.destination_verified = None;
+            self.clear_pair_match();
+            self.balance_result = None;
+        }
         self.geq_slot = Some(slot);
         self.settings.fx_slot = Some(slot);
-        self.wing.send(WingCommand::ReadGeq(slot));
+        self.save_active_speaker_profile();
         self.persist_settings();
+    }
+
+    fn set_pia_eq(&mut self, destination: Destination) {
+        if self.run_active() {
+            self.error("Stop the current action before changing the EQ.");
+            return;
+        }
+        if !pia_destination_ok(destination) {
+            self.error("The built-in PIA 560 is available on bus, matrix and main strips only.");
+            return;
+        }
+        if self.settings.stereo_pair {
+            self.error(
+                "The built-in PIA 560 is available in single-target mode; turn off the stereo \
+                 pair or use an FX-slot GEQ.",
+            );
+            return;
+        }
+        self.set_geq_slot(PIA_SLOT);
+        if self.geq_slot == Some(PIA_SLOT) {
+            self.insert_point = InsertPoint::Post;
+            self.settings.insert_point = InsertPoint::Post;
+            self.persist_settings();
+            self.wing.send(WingCommand::ReadGeq {
+                slot: PIA_SLOT,
+                destination,
+            });
+            self.ok("Reading the built-in PIA 560 EQ…");
+        }
+    }
+
+    fn active_speaker_profile(&self) -> SpeakerProfile {
+        SpeakerProfile {
+            destination: self.destination,
+            insert_point: self.insert_point,
+            fx_slot: self.geq_slot,
+        }
+    }
+
+    fn speaker_profile(&self, side: PairSide) -> SpeakerProfile {
+        match side {
+            PairSide::Left => self.settings.left_speaker.clone(),
+            PairSide::Right => self.settings.right_speaker.clone(),
+        }
+    }
+
+    fn store_speaker_profile(&mut self, side: PairSide, profile: SpeakerProfile) {
+        match side {
+            PairSide::Left => self.settings.left_speaker = profile,
+            PairSide::Right => self.settings.right_speaker = profile,
+        }
+    }
+
+    /// Persist the live target into the active side. Called on every explicit
+    /// destination/GEQ/insert change so switching sides never loses a binding.
+    fn save_active_speaker_profile(&mut self) {
+        if !self.settings.stereo_pair {
+            return;
+        }
+        let side = self.settings.pair_side;
+        let profile = self.active_speaker_profile();
+        self.store_speaker_profile(side, profile);
+    }
+
+    fn clear_pair_match(&mut self) {
+        self.center_match.clear();
+    }
+
+    fn clear_target_read_state(&mut self) {
+        self.clear_pair_match();
+        self.geq_current = None;
+        self.destination_verified = None;
+        self.last_receipt = None;
+        self.proposal = None;
+        self.proposal_expected = None;
+        self.pending_result = None;
+        self.measurement = None;
+        self.measurement_usable = false;
+        self.measurement_geq = None;
+        self.measurement_binding = MeasurementBinding::default();
+        self.measurement_id = None;
+        self.awaiting_apply = false;
+        self.balance_result = None;
+    }
+
+    fn apply_speaker_profile(&mut self, profile: SpeakerProfile) {
+        self.destination = profile.destination;
+        self.insert_point = profile.insert_point;
+        self.geq_slot = profile.fx_slot;
+        self.settings.destination = self.destination;
+        self.settings.insert_point = self.insert_point;
+        self.settings.fx_slot = self.geq_slot;
+        self.clear_target_read_state();
+        self.persist_settings();
+    }
+
+    fn sanitize_speaker_profile(&self, mut profile: SpeakerProfile) -> SpeakerProfile {
+        if let Some(destination) = profile.destination {
+            if !self.inventory.is_empty()
+                && !self.inventory.iter().any(|s| s.destination == destination)
+            {
+                profile.destination = None;
+                profile.fx_slot = None;
+            }
+        }
+        if let Some(slot) = profile.fx_slot {
+            if slot != PIA_SLOT
+                && !self.geq_slots.is_empty()
+                && !self.geq_slots.iter().any(|s| s.slot == slot)
+            {
+                profile.fx_slot = None;
+            }
+        }
+        if profile.destination.is_none() {
+            profile.fx_slot = None;
+        }
+        profile
+    }
+
+    fn set_stereo_pair(&mut self, enabled: bool) {
+        if self.run_active() || self.solo_pending {
+            self.error("Stop the current action before changing the speaker layout.");
+            return;
+        }
+        if enabled == self.settings.stereo_pair {
+            return;
+        }
+        if enabled {
+            if self.geq_slot == Some(PIA_SLOT) {
+                self.geq_slot = None;
+                self.geq_current = None;
+                self.settings.fx_slot = None;
+                self.ok(
+                    "The built-in PIA 560 is single-target only; choose an FX-slot GEQ for each \
+                     side.",
+                );
+            }
+            // Carry the current single-target binding into Left the first time
+            // the pair is enabled. An existing Left binding is never replaced.
+            if self.settings.left_speaker.destination.is_none() && self.destination.is_some() {
+                self.settings.left_speaker = self.active_speaker_profile();
+            }
+            self.settings.stereo_pair = true;
+            self.settings.pair_side = PairSide::Left;
+            let profile = self.sanitize_speaker_profile(self.settings.left_speaker.clone());
+            self.settings.left_speaker = profile.clone();
+            self.apply_speaker_profile(profile);
+            self.ok("Stereo L/R mode on. Tune and solo the left speaker first.");
+        } else {
+            self.save_active_speaker_profile();
+            self.settings.stereo_pair = false;
+            self.clear_pair_match();
+            self.balance_result = None;
+            self.persist_settings();
+            if self.solo_side.is_some() || self.solo_pending {
+                self.request_solo(None);
+            }
+            self.ok("Stereo L/R mode off. The active target stays selected.");
+        }
+    }
+
+    fn switch_pair_side(&mut self, side: PairSide) {
+        if self.run_active() || self.solo_pending {
+            self.error("Stop the current action before switching speakers.");
+            return;
+        }
+        if !self.settings.stereo_pair || side == self.settings.pair_side {
+            return;
+        }
+        let previous = self.settings.pair_side;
+        self.save_active_speaker_profile();
+        self.settings.pair_side = side;
+        let profile = self.sanitize_speaker_profile(self.speaker_profile(side));
+        self.store_speaker_profile(side, profile.clone());
+        self.apply_speaker_profile(profile);
+        self.ok(format!(
+            "{} speaker selected. Read its GEQ before tuning.",
+            side.label()
+        ));
+        if self.solo_side == Some(previous) {
+            // The operator was already listening to one side; follow the side
+            // switch so the next tune cannot measure the wrong loudspeaker.
+            self.request_solo(Some(side));
+        }
+    }
+
+    fn request_solo(&mut self, side: Option<PairSide>) {
+        if self.run_active() {
+            self.error("Stop the current action before changing the speaker solo.");
+            return;
+        }
+        if self.identity.is_none() {
+            self.error("Connect the WING before soloing a speaker side.");
+            return;
+        }
+        if self.solo_pending {
+            return;
+        }
+        if side == self.solo_side {
+            return;
+        }
+        if side.is_some() && self.routed_channels.is_empty() {
+            self.error(
+                "Check the WING oscillator routing in Setup first; solo needs to know which \
+                 channels feed the PA.",
+            );
+            return;
+        }
+        self.ensure_writes();
+        self.solo_pending = true;
+        self.wing.send(WingCommand::SoloSide(side));
+        self.ok(match side {
+            Some(side) => format!("Steering the test noise to the {} speaker…", side.label()),
+            None => "Restoring the original speaker pans…".into(),
+        });
+    }
+
+    fn stereo_solo_ready(&self) -> bool {
+        !self.settings.stereo_pair
+            || (!self.solo_pending && self.solo_side == Some(self.settings.pair_side))
+    }
+
+    fn pair_bindings(&self) -> Result<(SideBinding, SideBinding), String> {
+        let left = self.side_binding(PairSide::Left)?;
+        let right = self.side_binding(PairSide::Right)?;
+        if left.slot == PIA_SLOT || right.slot == PIA_SLOT {
+            return Err(
+                "The built-in PIA 560 is available in single-target mode; use FX-slot GEQs for \
+                 a stereo center match."
+                    .into(),
+            );
+        }
+        if left.slot == right.slot || left.destination == right.destination {
+            return Err(
+                "Left and Right must use different destinations and GEQ slots for the center match."
+                    .into(),
+            );
+        }
+        Ok((left, right))
+    }
+
+    fn side_binding(&self, side: PairSide) -> Result<SideBinding, String> {
+        let profile = self.speaker_profile(side);
+        let destination = profile
+            .destination
+            .ok_or_else(|| format!("Choose a destination for the {} speaker.", side.label()))?;
+        let slot = profile
+            .fx_slot
+            .ok_or_else(|| format!("Choose a GEQ slot for the {} speaker.", side.label()))?;
+        if slot == PIA_SLOT {
+            return Err(
+                "The built-in PIA 560 is available in single-target mode; use an FX-slot GEQ \
+                 for a stereo center match."
+                    .into(),
+            );
+        }
+        let Some(info) = self.destination_info(destination) else {
+            return Err(format!(
+                "The {} speaker's destination is not in the current console inventory. Refresh \
+                 the console.",
+                side.label()
+            ));
+        };
+        if !self.geq_slots.iter().any(|loaded| loaded.slot == slot) {
+            return Err(format!(
+                "FX{slot} is not a loaded 31-band GEQ for the {} speaker.",
+                side.label()
+            ));
+        }
+        if !insert_matches_geq(info, profile.insert_point, slot) {
+            return Err(format!(
+                "The {} speaker's {} insert is not FX{slot}, or it is bypassed. Fix the insert \
+                 in Setup first.",
+                side.label(),
+                profile.insert_point
+            ));
+        }
+        Ok(SideBinding {
+            slot,
+            destination,
+            point: profile.insert_point,
+        })
+    }
+
+    fn begin_pair_trim(&mut self, plan: PairTrimPlan) {
+        if self.run_active() || self.awaiting_apply {
+            self.error("Stop the current action before writing a level trim.");
+            return;
+        }
+        if self.solo_side.is_some() || self.solo_pending {
+            self.error("Choose Both speakers before writing a center-match trim.");
+            return;
+        }
+        if let Some(measured) = &self.balance_result {
+            if measured.channels != self.routed_channels
+                || measured.rta_channel != Some(self.rta_channel_applied)
+            {
+                self.error(
+                    "The oscillator routing or RTA input changed after the center measurement. \
+                     Measure both sides again.",
+                );
+                return;
+            }
+        }
+        if self.identity.is_none() {
+            self.error("Connect the WING before writing a level trim.");
+            return;
+        }
+        if !self.settings.stereo_pair {
+            self.error("Enable the left/right speaker pair before using per-side trims.");
+            return;
+        }
+        if self.center_match.pending_trim.is_some() {
+            return;
+        }
+        let binding = match self.side_binding(plan.side) {
+            Ok(binding) => binding,
+            Err(e) => {
+                self.error(e);
+                return;
+            }
+        };
+        if binding.slot != plan.slot
+            || binding.destination != plan.destination
+            || binding.point != plan.point
+        {
+            self.error(
+                "The selected GEQ or insert changed after the center measurement. Measure both \
+                 sides again.",
+            );
+            return;
+        }
+        if (plan.expected_geq.trim_db - plan.current_trim_db).abs() > 0.13 {
+            self.error("The measured trim changed. Measure both sides again.");
+            return;
+        }
+        if (plan.new_trim_db - plan.current_trim_db).abs() < 0.125 {
+            self.error("That trim is already at the measured value; no write is needed.");
+            return;
+        }
+        let note = format!(
+            "Before center-match trim: {} {} by {:.2} dB (FX{})",
+            plan.kind.verb(),
+            plan.side.label().to_lowercase(),
+            plan.delta_db.abs(),
+            plan.slot
+        );
+        if !self.persist_snapshot(
+            plan.slot,
+            &plan.expected_geq,
+            plan.destination,
+            plan.point,
+            &note,
+        ) {
+            return;
+        }
+        self.center_match
+            .queue_trim(self.balance_result.clone(), plan.clone());
+        self.ensure_writes();
+        self.wing.send(WingCommand::SetGeqTrim {
+            side: plan.side,
+            slot: plan.slot,
+            expected: plan.expected_geq.clone(),
+            trim_db: plan.new_trim_db,
+            destination: plan.destination,
+            point: plan.point,
+        });
+        self.ok(format!(
+            "Writing the {} GEQ trim to {:+.2} dB…",
+            plan.side.label(),
+            plan.new_trim_db
+        ));
+    }
+
+    fn speaker_side_summary(&self, side: PairSide) -> String {
+        let profile = self.speaker_profile(side);
+        let destination = profile
+            .destination
+            .map(|destination| destination.to_string())
+            .unwrap_or_else(|| "Not set".into());
+        let slot = profile
+            .fx_slot
+            .map(|slot| format!("FX{slot}"))
+            .unwrap_or_else(|| "no GEQ".into());
+        format!("{destination} · {} · {slot}", profile.insert_point)
+    }
+
+    fn retry_match_confirmation(&mut self) {
+        if self.center_match.baseline.is_none() || self.center_match.applied.is_none() {
+            self.error("There is no applied trim to confirm. Measure both sides first.");
+            return;
+        }
+        let previous_confirmation = self.center_match.arm_retry();
+        self.begin_balance_check();
+        if !self.balance_running {
+            // The sweep was refused before it started (for example because the
+            // other oscillator is live). Leave the previous confirmation and
+            // the normal measurement state untouched.
+            self.center_match.cancel_retry(previous_confirmation);
+        }
     }
 
     fn ensure_writes(&self) {
         self.wing.send(WingCommand::EnableWrites(true));
     }
 
+    /// Raise the WING preamp in 3 dB steps while a measurement is waiting for
+    /// signal. This is the same safe increment the automatic tune uses; the
+    /// write gate is opened only for the verified gain write.
+    fn raise_measurement_gain(&mut self, steps: &mut u8) -> bool {
+        if self.measurement_gain_pending {
+            return true;
+        }
+        let Some(gain) = self.input_gain else {
+            return false;
+        };
+        if *steps >= 12 {
+            return false;
+        }
+        let Some(gain_db) = next_measurement_gain(gain) else {
+            return false;
+        };
+        self.measurement_gain_pending = true;
+        self.ensure_writes();
+        self.wing.send(WingCommand::SetInputGain {
+            channel: self.settings.mic_channel,
+            gain_db,
+        });
+        self.wing.send(WingCommand::EnableWrites(false));
+        *steps += 1;
+        self.ok(format!(
+            "No signal yet; raising the reference-mic preamp to {gain_db:+.1} dB…"
+        ));
+        true
+    }
+
+    fn lower_measurement_gain(&mut self, steps: &mut u8) -> bool {
+        if self.measurement_gain_pending {
+            return true;
+        }
+        let Some(gain) = self.input_gain else {
+            return false;
+        };
+        if *steps >= 12 {
+            return false;
+        }
+        let Some(gain_db) = next_measurement_gain_down(gain) else {
+            return false;
+        };
+        self.measurement_gain_pending = true;
+        self.ensure_writes();
+        self.wing.send(WingCommand::SetInputGain {
+            channel: self.settings.mic_channel,
+            gain_db,
+        });
+        self.wing.send(WingCommand::EnableWrites(false));
+        *steps += 1;
+        self.ok(format!(
+            "Input is hot; lowering the reference-mic preamp to {gain_db:+.1} dB…"
+        ));
+        true
+    }
+
+    fn restore_measurement_gain(&mut self) {
+        self.measurement_gain_pending = false;
+        let Some(gain_db) = self.measurement_gain_before.take() else {
+            return;
+        };
+        if self.identity.is_none() {
+            return;
+        }
+        self.ensure_writes();
+        self.wing.send(WingCommand::SetInputGain {
+            channel: self.settings.mic_channel,
+            gain_db,
+        });
+        self.wing.send(WingCommand::EnableWrites(false));
+    }
+
     fn begin_measurement(&mut self) {
+        self.measurement_gain_before = None;
+        self.measurement_gain_pending = false;
+        if self.center_match.awaiting_confirmation {
+            self.error(
+                "Confirm or retry the center-match sweep before starting another measurement.",
+            );
+            return;
+        }
+        if self.center_match.pending_trim.is_some() {
+            self.error("Wait for the center-match trim write to finish before measuring.");
+            return;
+        }
         if !self.auto_active() {
             self.late_prepare_restore = None;
         }
@@ -1314,6 +2435,7 @@ impl AutoEqApp {
             point: self.insert_point,
             oscillator: self.oscillator_config(),
             rta_channel: self.wants_rta().then_some(self.settings.mic_channel),
+            input_channel: self.settings.mic_channel,
         });
         self.measure_state = MeasureState::Starting;
         self.proposal = None;
@@ -1361,6 +2483,7 @@ impl AutoEqApp {
         {
             self.stop_auto_tune();
         }
+        self.restore_measurement_gain();
         let index = self.settings.oscillator_index;
         self.wing.send(WingCommand::StopOscillator(index));
         self.wing.send(WingCommand::EnableWrites(false));
@@ -1391,8 +2514,17 @@ impl AutoEqApp {
             self.error("Connect the WING before checking speaker balance.");
             return;
         }
-        if self.auto_active() || self.measure_state.active() || self.awaiting_apply {
-            self.error("Finish or stop the current measurement before checking balance.");
+        if self.auto_active()
+            || self.measure_state.active()
+            || self.awaiting_apply
+            || self.balance_running
+            || self.center_match.pending_trim.is_some()
+        {
+            self.error("Finish or stop the current action before checking balance.");
+            return;
+        }
+        if self.solo_pending {
+            self.error("Wait for the speaker solo to finish, then run the center check.");
             return;
         }
         if self.routed_channels.is_empty() {
@@ -1402,20 +2534,77 @@ impl AutoEqApp {
             );
             return;
         }
-        if self.rta_frame.is_none() {
-            self.error("The WING RTA is not streaming; wait for it and try again.");
+        if !self.wants_rta() {
+            self.error("The center match needs the WING network RTA, not the USB microphone.");
             return;
         }
-        self.balance_result = None;
+        if !self.input_ready() {
+            self.error(format!(
+                "The WING RTA is not ready on CH{}. Wait for it and try again.",
+                self.settings.mic_channel
+            ));
+            return;
+        }
+        if let Some(osc) = self.live_other_oscillator() {
+            self.error(format!(
+                "OSC{} is live ({} at {:+.1} dB). Mute it before the center match; its signal \
+                 would contaminate both sides.",
+                osc.index, osc.mode, osc.level_db
+            ));
+            return;
+        }
+        let (left_binding, right_binding) = if self.settings.stereo_pair {
+            let (left, right) = match self.pair_bindings() {
+                Ok(bindings) => bindings,
+                Err(e) => {
+                    self.error(format!("Both sides are not ready: {e}"));
+                    return;
+                }
+            };
+            (Some(left), Some(right))
+        } else {
+            (None, None)
+        };
+        let expected_input_gain = if self.center_match.awaiting_confirmation {
+            let Some(gain) = self
+                .center_match
+                .baseline
+                .as_ref()
+                .and_then(|baseline| baseline.input_gain_db)
+            else {
+                self.error(
+                    "The pre-trim sweep did not record the reference-mic preamp gain, so the \
+                     confirmation cannot prove a valid level comparison. Start the center match \
+                     over.",
+                );
+                return;
+            };
+            Some(gain)
+        } else {
+            None
+        };
         self.balance_running = true;
         self.wing.reset_blocking();
         self.ensure_writes();
+        // The center check owns the pans. Release a latched speaker solo in
+        // the same command stream before the left/right sweep starts.
+        if self.solo_side.is_some() {
+            self.wing.send(WingCommand::SoloSide(None));
+            self.solo_side = None;
+        }
         self.wing.send(WingCommand::RunBalance {
             channels: self.routed_channels.clone(),
             oscillator: self.oscillator_config(),
             seconds: 2.0,
+            left_binding,
+            right_binding,
+            input_channel: self.settings.mic_channel,
+            expected_input_gain,
+            rta_channel: Some(self.rta_channel_applied),
         });
-        self.ok("Checking left and right speaker levels; the test noise is steered side to side…");
+        self.ok(
+            "Matching left and right at the center seat; the test noise is steered side to side…",
+        );
     }
 
     fn stop_test_oscillator(&mut self) {
@@ -1527,6 +2716,14 @@ impl AutoEqApp {
     }
 
     fn begin_apply(&mut self) {
+        if self.balance_running
+            || self.center_match.pending_trim.is_some()
+            || self.center_match.awaiting_confirmation
+            || self.measure_state.active()
+        {
+            self.error("Finish the center match or trim write before applying a correction.");
+            return;
+        }
         if self.identity.is_none() {
             self.error("The WING is not connected; no write was made.");
             return;
@@ -1575,6 +2772,10 @@ impl AutoEqApp {
         destination: Destination,
         point: InsertPoint,
     ) {
+        if self.run_active() {
+            self.error("Stop the current action before restoring a snapshot.");
+            return;
+        }
         if self.identity.is_none() {
             self.error("The WING is not connected; no write was made.");
             return;
@@ -1584,14 +2785,24 @@ impl AutoEqApp {
         // before the write so a console edit cannot be silently discarded.
         let Some(current) = self.geq_current.clone() else {
             self.error(format!(
-                "Read FX{slot} in Setup before restoring; no write was made."
+                "Read {} in Setup before restoring; no write was made.",
+                if slot == PIA_SLOT {
+                    "the built-in PIA 560".to_string()
+                } else {
+                    format!("FX{slot}")
+                }
             ));
             return;
         };
         if self.geq_slot != Some(slot) {
             self.error(format!(
-                "The current GEQ view is not FX{slot}. Read that slot before restoring; no \
-                 write was made."
+                "The current EQ view is not {}. Read that target before restoring; no write \
+                 was made.",
+                if slot == PIA_SLOT {
+                    "PIA 560".to_string()
+                } else {
+                    format!("FX{slot}")
+                }
             ));
             return;
         }
@@ -1628,11 +2839,47 @@ impl AutoEqApp {
             && self.geq_current.is_some()
             && self.geq_slot.is_some()
             && self.destination.is_some()
+            && self.target_insert_matches()
             && !self.measure_state.active()
     }
 
+    fn run_active(&self) -> bool {
+        self.measure_state.active()
+            || self.auto_active()
+            || self.balance_running
+            || self.center_match.pending_trim.is_some()
+            || self.center_match.awaiting_confirmation
+            || self.awaiting_apply
+    }
+
+    /// The GEQ must be the effect currently inserted at the selected target
+    /// and insert point. The worker verifies this again before writing, but
+    /// gating here keeps the UI from arming a tune it knows cannot work.
+    fn target_insert_matches(&self) -> bool {
+        let (Some(slot), Some(dest)) = (self.geq_slot, self.destination) else {
+            return false;
+        };
+        if slot == PIA_SLOT {
+            return pia_destination_ok(dest)
+                && self
+                    .geq_current
+                    .as_ref()
+                    .map(|state| state.kind == geq::GeqType::Pia560)
+                    .unwrap_or(false);
+        }
+        let Some(info) = self.destination_info(dest) else {
+            return false;
+        };
+        insert_matches_geq(info, self.insert_point, slot)
+    }
+
     fn manual_measure_ready(&self) -> bool {
-        self.can_measure() && !self.auto_active() && !self.balance_running && !self.awaiting_apply
+        self.can_measure()
+            && !self.auto_active()
+            && !self.balance_running
+            && !self.center_match.awaiting_confirmation
+            && self.center_match.pending_trim.is_none()
+            && !self.awaiting_apply
     }
 
     fn start_audio(&mut self) {
@@ -1808,30 +3055,102 @@ impl AutoEqApp {
     }
 
     fn import_curve(&mut self) {
-        let path = self.import_path.trim();
+        let path = self.import_path.trim().to_string();
         if path.is_empty() {
             self.error("Enter a CSV path to import.");
             return;
         }
-        match std::fs::read_to_string(path) {
-            Ok(text) => {
-                let name = Path::new(path)
-                    .file_stem()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("Imported");
-                match TargetCurve::from_csv(name, &text) {
-                    Ok(curve) => {
-                        self.curve_name = curve.name.clone();
-                        self.curve_draft = curve;
-                        self.selected_curve_id = None;
-                        self.curve_error = None;
-                        self.ok("Curve imported. Review it, then save it.");
-                    }
-                    Err(e) => self.error(format!("Could not parse the curve: {e}")),
-                }
-            }
-            Err(e) => self.error(format!("Could not read the file: {e}")),
+        self.import_curve_from_path(Path::new(&path));
+    }
+
+    /// Load a target CSV, save it into the local curve library and make it the
+    /// active goal. Drag/drop and the native file picker both use this path,
+    /// so a dropped file cannot leave a half-selected draft behind.
+    fn import_curve_from_path(&mut self, path: &Path) {
+        if self.run_active() {
+            self.error("Stop the current run before changing the target curve.");
+            return;
         }
+        let is_csv = path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .map(|ext| ext.eq_ignore_ascii_case("csv"))
+            .unwrap_or(false);
+        if !is_csv {
+            self.error("Drop a .csv target curve (frequency_hz,gain_db).");
+            return;
+        }
+        let text = match std::fs::read_to_string(path) {
+            Ok(text) => text,
+            Err(e) => {
+                self.error(format!("Could not read the target curve: {e}"));
+                return;
+            }
+        };
+        let name = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("Imported")
+            .to_string();
+        let curve = match TargetCurve::from_csv(name, &text) {
+            Ok(curve) => curve,
+            Err(e) => {
+                self.error(format!("Could not parse the target curve: {e}"));
+                return;
+            }
+        };
+        self.curve_name = curve.name.clone();
+        self.curve_draft = curve;
+        self.import_path = path.display().to_string();
+        // Re-importing the same filename updates that curve instead of piling
+        // up duplicates in the saved-curve list.
+        self.selected_curve_id = self
+            .saved_curves
+            .iter()
+            .find(|saved| saved.curve.name.eq_ignore_ascii_case(&self.curve_name))
+            .map(|saved| saved.id.clone());
+        self.curve_error = None;
+        self.target_editor_open = true;
+        self.save_curve_draft();
+        if self.selected_curve_id.is_some() {
+            self.ok(format!(
+                "Imported {} and made it the active target curve.",
+                self.curve_name
+            ));
+        }
+    }
+
+    fn pick_curve_file(&mut self) {
+        if self.run_active() {
+            self.error("Stop the current run before changing the target curve.");
+            return;
+        }
+        if let Some(path) = rfd::FileDialog::new()
+            .add_filter("Target curve CSV", &["csv"])
+            .set_title("Choose a target curve CSV")
+            .pick_file()
+        {
+            self.import_curve_from_path(&path);
+        }
+    }
+
+    fn handle_dropped_curve_files(&mut self, ctx: &egui::Context) {
+        let dropped = ctx.input_mut(|input| std::mem::take(&mut input.raw.dropped_files));
+        if dropped.is_empty() {
+            return;
+        }
+        if self.run_active() {
+            self.error("Stop the current run before importing a target curve.");
+            return;
+        }
+        let Some(path) = dropped.into_iter().find_map(|file| {
+            let path = file.path();
+            (!path.as_os_str().is_empty()).then(|| path.to_path_buf())
+        }) else {
+            self.error("This drop has no readable file path. Choose the CSV with the file picker.");
+            return;
+        };
+        self.import_curve_from_path(&path);
     }
 
     fn export_curve(&mut self) {
@@ -1876,6 +3195,7 @@ impl eframe::App for AutoEqApp {
         }
 
         let ctx = ui.ctx().clone();
+        self.handle_dropped_curve_files(&ctx);
         if ctx.input(|i| i.modifiers.command && !i.modifiers.shift) {
             for (tab, key) in [
                 (Tab::Start, egui::Key::Num1),
@@ -1965,14 +3285,28 @@ impl Drop for AutoEqApp {
             .auto_run
             .as_ref()
             .and_then(|run| run.rta_original.clone())
-            .or_else(|| self.rta_config_before.clone());
-        if let Some(config) = rta {
+            .or_else(|| self.rta_config_before.clone())
+            .or_else(|| self.center_rta_before.clone());
+        let center_gain = self
+            .center_gain_before
+            .take()
+            .or_else(|| self.measurement_gain_before.take());
+        if rta.is_some() || center_gain.is_some() {
             // Closing during a measurement or automatic tune must not leave the
-            // console RTA repointed at the mic input. Queue the restore before
+            // console RTA repointed at the mic input or the preamp changed.
+            // Queue the restores before
             // the shutdown command and keep the write gate open just long
             // enough for the worker to process it.
             let _ = self.wing.tx.send(WingCommand::EnableWrites(true));
-            let _ = self.wing.tx.send(WingCommand::RestoreRta(config));
+            if let Some(gain) = center_gain {
+                let _ = self.wing.tx.send(WingCommand::SetInputGain {
+                    channel: self.settings.mic_channel,
+                    gain_db: gain,
+                });
+            }
+            if let Some(config) = rta {
+                let _ = self.wing.tx.send(WingCommand::RestoreRta(config));
+            }
         }
         let _ = self.wing.tx.send(WingCommand::StopOscillator(index));
         let _ = self.wing.tx.send(WingCommand::EnableWrites(false));
@@ -2057,9 +3391,148 @@ pub(crate) fn is_wing_audio_device(device: &InputDeviceInfo) -> bool {
     name.contains("wing") || manufacturer.contains("wing")
 }
 
+/// The GEQ already inserted on a target, but only when that FX slot is loaded
+/// with a 31-band GEQ. Inserts often hold a compressor or another effect, and
+/// selecting one would turn a valid target choice into a misleading "not a
+/// WING 31-band GEQ" error before the user asked to read anything.
+fn inserted_geq_slot(info: &StripInfo, point: InsertPoint, slots: &[GeqSlot]) -> Option<u8> {
+    insert_at(info, point)
+        .fx
+        .filter(|slot| slots.iter().any(|s| s.slot == *slot))
+}
+
+fn pia_destination_ok(destination: Destination) -> bool {
+    matches!(
+        destination.kind,
+        StripKind::Bus | StripKind::Main | StripKind::Matrix
+    )
+}
+
+fn insert_at(info: &StripInfo, point: InsertPoint) -> &InsertInfo {
+    if point == InsertPoint::Pre {
+        &info.pre
+    } else {
+        &info.post
+    }
+}
+
+/// The chosen GEQ must be the active effect at the selected insert point.
+fn insert_matches_geq(info: &StripInfo, point: InsertPoint, slot: u8) -> bool {
+    let insert = insert_at(info, point);
+    insert.on && insert.fx == Some(slot)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn manual_measurement_gain_steps_stop_at_the_preamp_limit() {
+        assert_eq!(next_measurement_gain(0.0), Some(3.0));
+        assert_eq!(next_measurement_gain(44.5), Some(45.5));
+        assert_eq!(next_measurement_gain(45.5), None);
+        assert_eq!(next_measurement_gain_down(0.0), Some(-3.0));
+        assert_eq!(next_measurement_gain_down(-3.0), None);
+    }
+
+    fn match_balance(difference_db: f64) -> BalanceResult {
+        BalanceResult {
+            left_db: -30.0,
+            right_db: -30.0 + difference_db,
+            channels: vec![1],
+            main_balance_db: 0.0,
+            left_bands_db: Vec::new(),
+            right_bands_db: Vec::new(),
+            left_geq: None,
+            right_geq: None,
+            left_binding: None,
+            right_binding: None,
+            rta_channel: Some(1),
+            input_gain_db: Some(0.0),
+        }
+    }
+
+    fn trim_plan() -> PairTrimPlan {
+        PairTrimPlan {
+            side: PairSide::Right,
+            kind: TrimMatchKind::LowerLouder,
+            delta_db: -3.0,
+            current_trim_db: 0.0,
+            new_trim_db: -3.0,
+            before_level_db: -27.0,
+            predicted_level_db: -30.0,
+            target_level_db: -30.0,
+            slot: 10,
+            destination: Destination::new(wing_controller::StripKind::Bus, 2),
+            point: InsertPoint::Post,
+            expected_geq: GeqState::flat(geq::GeqType::Standard),
+            recommended: true,
+        }
+    }
+
+    #[test]
+    fn center_match_arms_only_after_a_trim_is_written() {
+        let mut center = CenterMatch::default();
+        center.record_baseline(match_balance(3.0));
+        center.queue_trim(None, trim_plan());
+        assert!(center.pending_trim.is_some());
+        assert!(!center.awaiting_confirmation);
+        center.trim_applied(trim_plan());
+        assert!(center.pending_trim.is_none());
+        assert!(center.applied.is_some());
+        assert!(center.awaiting_confirmation);
+        assert!(center.baseline.is_some());
+    }
+
+    #[test]
+    fn center_match_confirmation_and_failure_clear_armed_state() {
+        let mut center = CenterMatch::default();
+        center.record_baseline(match_balance(3.0));
+        center.trim_applied(trim_plan());
+        center.record_confirmation(match_balance(0.1));
+        assert!(!center.awaiting_confirmation);
+        assert!(center.confirmation.is_some());
+        assert!(center.baseline.is_some());
+        center.clear();
+        assert!(center.baseline.is_none());
+        assert!(center.confirmation.is_none());
+        assert!(center.applied.is_none());
+        assert!(center.pending_trim.is_none());
+    }
+
+    #[test]
+    fn failed_second_trim_keeps_the_previous_confirmed_state() {
+        let mut center = CenterMatch::default();
+        center.record_baseline(match_balance(3.0));
+        center.trim_applied(trim_plan());
+        center.record_confirmation(match_balance(0.1));
+        assert!(center.confirmation.is_some());
+        assert!(center.applied.is_some());
+        center.queue_trim(Some(match_balance(0.1)), trim_plan());
+        assert!(center.pending_trim.is_some());
+        assert!(center.confirmation.is_some());
+        assert!(center.applied.is_some());
+        assert!((center.baseline.as_ref().unwrap().difference_db() - 3.0).abs() < 1e-9);
+        center.trim_failed();
+        assert!(center.pending_trim.is_none());
+        assert!(!center.awaiting_confirmation);
+        assert!(center.confirmation.is_some());
+        assert!(center.applied.is_some());
+    }
+
+    #[test]
+    fn retry_arm_and_cancel_restore_the_previous_confirmation() {
+        let mut center = CenterMatch::default();
+        center.record_baseline(match_balance(3.0));
+        center.trim_applied(trim_plan());
+        center.record_confirmation(match_balance(0.1));
+        let previous = center.arm_retry();
+        assert!(center.awaiting_confirmation);
+        assert!(center.confirmation.is_none());
+        center.cancel_retry(previous);
+        assert!(!center.awaiting_confirmation);
+        assert!(center.confirmation.is_some());
+    }
 
     fn device(name: &str, manufacturer: Option<&str>) -> InputDeviceInfo {
         InputDeviceInfo {
@@ -2088,11 +3561,74 @@ mod tests {
     }
 
     #[test]
+    fn pia_560_is_limited_to_bus_matrix_and_main() {
+        assert!(pia_destination_ok(Destination::new(StripKind::Bus, 1)));
+        assert!(pia_destination_ok(Destination::new(StripKind::Main, 1)));
+        assert!(pia_destination_ok(Destination::new(StripKind::Matrix, 1)));
+        assert!(!pia_destination_ok(Destination::new(StripKind::Channel, 1)));
+        assert!(!pia_destination_ok(Destination::new(StripKind::Aux, 1)));
+    }
+
+    fn strip(fx: Option<u8>, on: bool) -> StripInfo {
+        StripInfo {
+            destination: Destination::new(wing_controller::StripKind::Bus, 1),
+            name: "Main PA".into(),
+            pre: InsertInfo::default(),
+            post: InsertInfo { fx, on, mode: None },
+        }
+    }
+
+    #[test]
+    fn inserted_geq_must_be_a_loaded_geq_slot() {
+        let slots = vec![GeqSlot {
+            slot: 2,
+            model: "GEQ".into(),
+        }];
+        assert_eq!(
+            inserted_geq_slot(&strip(Some(2), true), InsertPoint::Post, &slots),
+            Some(2)
+        );
+        assert_eq!(
+            inserted_geq_slot(&strip(Some(4), true), InsertPoint::Post, &slots),
+            None
+        );
+        assert_eq!(
+            inserted_geq_slot(&strip(None, false), InsertPoint::Post, &slots),
+            None
+        );
+    }
+
+    #[test]
+    fn measurement_requires_the_active_inserted_geq() {
+        assert!(insert_matches_geq(
+            &strip(Some(2), true),
+            InsertPoint::Post,
+            2
+        ));
+        assert!(!insert_matches_geq(
+            &strip(Some(2), false),
+            InsertPoint::Post,
+            2
+        ));
+        assert!(!insert_matches_geq(
+            &strip(Some(4), true),
+            InsertPoint::Post,
+            2
+        ));
+        assert!(!insert_matches_geq(
+            &strip(None, false),
+            InsertPoint::Post,
+            2
+        ));
+    }
+
+    #[test]
     fn wing_rta_frame_becomes_a_measurement_frame() {
         let frame = RtaFrame {
             bands_db: (0..120).map(|i| -70.0 + i as f64 * 0.25).collect(),
             input_db: -24.0,
             seq: 7,
+            channel: 1,
         };
         let spectrum = rta_spectrum_frame(&frame, 11).expect("valid RTA frame converts");
         assert_eq!(spectrum.seq, 11);
@@ -2110,6 +3646,7 @@ mod tests {
             bands_db: vec![-60.0; 119],
             input_db: -20.0,
             seq: 1,
+            channel: 1,
         };
         assert!(rta_spectrum_frame(&frame, 1).is_none());
     }

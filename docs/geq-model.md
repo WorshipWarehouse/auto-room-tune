@@ -1,5 +1,9 @@
 # WING 31-band GEQ model
 
+The app also supports the WING's built-in **PIA 560** ten-band EQ on bus,
+matrix and main strips. It is not an FX slot: see
+[wing-integration.md](wing-integration.md#built-in-pia-560-eq-no-fx-slot).
+
 ## Protocol facts used by the app
 
 - **31 bands**, one third of an octave apart, 20 Hz to 20 kHz:
@@ -13,8 +17,10 @@
 - The GEQ type is `STD` (Standard) or `TRU` (True Curve). AutoEQ never changes
   the type; it reads the current type and refuses to write a proposal with a
   different one.
-- The effect also has an output **trim**. The app reads and preserves trim but
-  never adjusts it: trim changes level, not response shape.
+- The effect also has an output **trim** (−15…+15 dB, 0.25 dB steps). The room-
+  correction path reads and preserves it. The stereo center-match step can write
+  one side's trim after a separate confirmation; a trim changes level, not
+  response shape. Trim is part of the GEQ snapshot and is restored with the bands.
 - **No band ids are hard-coded.** libwing's bundled property map was captured
   without a GEQ model loaded and contains no GEQ band nodes. At runtime the app
   reads `/fx/{slot}/mdl`, confirms the model is GEQ, requests the slot's node
@@ -26,6 +32,13 @@ This was checked against the WING Remote Protocols document and libwing 1.0.6's
 property map. It has not yet been re-checked against a physical console.
 
 ## Response model
+
+The PIA 560 model uses ten one-octave peaking filters at 31, 63, 125, 250,
+500, 1k, 2k, 4k, 8k and 16 kHz with a fixed Q of 1.414. The real API 560 uses
+proportional Q (wider for small moves, narrower near full boost/cut); that
+dependence is not modelled because API does not publish the curve. Treat PIA
+predictions as approximate and verify with a second measurement, exactly like
+the 31-band model.
 
 ### STD — constant-Q peaking cascade
 

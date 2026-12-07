@@ -108,8 +108,9 @@ access is required except the local WING connection.
   `set_writes_enabled(true)`, which the UI requests only after a confirmed action.
 - **Transactional apply.** The app saves a complete snapshot, re-reads the GEQ
   and checks it atomically immediately before writing, refuses if it changed,
-  verifies the insert, writes only changed bands, then verifies all 31 bands and
-  trim. Verification failure restores every band written.
+  verifies the insert, writes only changed bands and trim, then verifies all 31
+  bands and trim. Verification failure restores every band and trim value
+  written.
 - **Measurement context is explicit.** A measurement stores its GEQ slot,
   destination, insert point and starting GEQ. Generation and apply refuse if the
   current selection no longer matches, preventing a correction measured on one

@@ -67,12 +67,140 @@ fn finds_geq_slots_and_reads_bands_through_discovery() {
 }
 
 #[test]
+fn trim_write_changes_only_the_trim() {
+    let mut c = controller();
+    c.set_writes_enabled(true);
+    let before = c.read_geq(1).unwrap();
+    let receipt = c
+        .set_geq_trim_verified(
+            1,
+            &before,
+            -3.25,
+            Destination::new(StripKind::Channel, 1),
+            InsertPoint::Post,
+        )
+        .unwrap();
+    assert!((receipt.after.trim_db + 3.25).abs() < 1e-9);
+    assert_eq!(receipt.after.gains_db, before.gains_db);
+    assert!(receipt.bands_written.is_empty());
+}
+
+#[test]
+fn trim_write_refuses_a_stale_geq_state() {
+    let mut c = controller();
+    c.set_writes_enabled(true);
+    let before = c.read_geq(1).unwrap();
+    c.set_geq_trim_verified(
+        1,
+        &before,
+        -2.0,
+        Destination::new(StripKind::Channel, 1),
+        InsertPoint::Post,
+    )
+    .unwrap();
+    let err = c
+        .set_geq_trim_verified(
+            1,
+            &before,
+            -4.0,
+            Destination::new(StripKind::Channel, 1),
+            InsertPoint::Post,
+        )
+        .unwrap_err();
+    assert!(matches!(err, WingError::StateChanged));
+}
+
+#[test]
+fn trim_write_uses_the_hardware_range_and_step() {
+    let mut c = controller();
+    c.set_writes_enabled(true);
+    let before = c.read_geq(1).unwrap();
+    let receipt = c
+        .set_geq_trim_verified(
+            1,
+            &before,
+            20.0,
+            Destination::new(StripKind::Channel, 1),
+            InsertPoint::Post,
+        )
+        .unwrap();
+    assert!((receipt.after.trim_db - 15.0).abs() < 1e-9);
+}
+
+#[test]
+fn a_snapshot_restore_can_return_the_trim() {
+    let mut c = controller();
+    c.set_writes_enabled(true);
+    let before = c.read_geq(1).unwrap();
+    c.set_geq_trim_verified(
+        1,
+        &before,
+        -3.0,
+        Destination::new(StripKind::Channel, 1),
+        InsertPoint::Post,
+    )
+    .unwrap();
+    let restored = c
+        .restore_geq(
+            1,
+            &before,
+            Destination::new(StripKind::Channel, 1),
+            InsertPoint::Post,
+        )
+        .unwrap();
+    assert!((restored.after.trim_db - before.trim_db).abs() < 1e-9);
+}
+
+#[test]
 fn only_a_real_geq_model_is_listed() {
     let mut c = controller();
     c.transport_mut()
         .set("/fx/2/mdl", NodeValue::Text("PIA".into()));
     let slots = c.list_geq_slots().unwrap();
     assert_eq!(slots.iter().map(|s| s.slot).collect::<Vec<_>>(), vec![1]);
+}
+
+#[test]
+fn reads_and_writes_the_built_in_pia_560() {
+    let mut c = controller();
+    let dest = Destination::new(StripKind::Bus, 1);
+    let before = c.read_geq_at(0, dest).unwrap();
+    assert_eq!(before.kind, GeqType::Pia560);
+    assert!(before.is_flat());
+
+    c.set_writes_enabled(true);
+    let mut proposed = before.clone();
+    proposed.gains_db[2] = 3.0;
+    proposed.gains_db[17] = -1.5;
+    proposed.trim_db = -0.5;
+    let receipt = c
+        .apply_geq_verified(0, &before, &proposed, dest, InsertPoint::Post)
+        .unwrap();
+    assert_eq!(receipt.slot, 0);
+    assert_eq!(receipt.bands_written, vec![2, 17]);
+    assert!((receipt.after.gains_db[2] - 3.0).abs() < 1e-9);
+    assert!((receipt.after.trim_db + 0.5).abs() < 1e-9);
+    let band_id = c.transport_mut().pia_band_id(0);
+    assert!(c
+        .transport_mut()
+        .writes
+        .iter()
+        .any(|(id, _)| *id == band_id));
+    let restored = c
+        .restore_geq_verified(0, &receipt.after, &before, dest, InsertPoint::Post)
+        .unwrap();
+    assert!(restored.after.is_flat());
+    assert!(restored.after.trim_db.abs() < 1e-9);
+}
+
+#[test]
+fn pia_is_refused_on_a_channel_strip() {
+    let mut c = controller();
+    assert!(matches!(
+        c.read_geq_at(0, Destination::new(StripKind::Channel, 1))
+            .unwrap_err(),
+        WingError::PiaUnavailable { .. }
+    ));
 }
 
 #[test]

@@ -58,6 +58,42 @@ impl Default for MeasurementSource {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PairSide {
+    #[default]
+    Left,
+    Right,
+}
+
+impl PairSide {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Left => "Left",
+            Self::Right => "Right",
+        }
+    }
+}
+
+/// One side of a stereo speaker pair. The GEQ binding is kept separately so
+/// switching sides in Setup never writes (or reads) the other side's effect.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SpeakerProfile {
+    pub destination: Option<Destination>,
+    pub insert_point: InsertPoint,
+    pub fx_slot: Option<u8>,
+}
+
+impl Default for SpeakerProfile {
+    fn default() -> Self {
+        Self {
+            destination: None,
+            insert_point: InsertPoint::Post,
+            fx_slot: None,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppSettings {
@@ -77,6 +113,12 @@ pub struct AppSettings {
     pub destination: Option<Destination>,
     pub insert_point: InsertPoint,
     pub fx_slot: Option<u8>,
+    /// Opt-in stereo workflow. Off keeps the established single-target path.
+    pub stereo_pair: bool,
+    pub left_speaker: SpeakerProfile,
+    pub right_speaker: SpeakerProfile,
+    /// Last side selected in Setup; does not imply that side is soloed.
+    pub pair_side: PairSide,
     pub optimization: OptimizerConfig,
     pub calibration_file: Option<String>,
     pub last_measurement_id: Option<String>,
@@ -101,6 +143,10 @@ impl Default for AppSettings {
             destination: None,
             insert_point: InsertPoint::Post,
             fx_slot: None,
+            stereo_pair: false,
+            left_speaker: SpeakerProfile::default(),
+            right_speaker: SpeakerProfile::default(),
+            pair_side: PairSide::Left,
             optimization: OptimizerConfig::default(),
             calibration_file: None,
             last_measurement_id: None,

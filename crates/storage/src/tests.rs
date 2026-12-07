@@ -95,6 +95,36 @@ fn partial_settings_file_keeps_safe_defaults() {
     assert_eq!(loaded.wing_host, "10.0.0.9");
     assert_eq!(loaded.insert_point, InsertPoint::Post);
     assert_eq!(loaded.optimization.max_cut_db, -6.0);
+    assert!(!loaded.stereo_pair);
+    assert!(loaded.left_speaker.destination.is_none());
+    assert_eq!(loaded.pair_side, PairSide::Left);
+}
+
+#[test]
+fn speaker_pair_settings_round_trip() {
+    let (_dir, s) = storage();
+    let mut settings = s.load_settings().unwrap();
+    settings.stereo_pair = true;
+    settings.pair_side = PairSide::Right;
+    settings.left_speaker = SpeakerProfile {
+        destination: Some(Destination::new(wing_controller::StripKind::Bus, 1)),
+        insert_point: InsertPoint::Pre,
+        fx_slot: Some(9),
+    };
+    settings.right_speaker = SpeakerProfile {
+        destination: Some(Destination::new(wing_controller::StripKind::Bus, 2)),
+        insert_point: InsertPoint::Post,
+        fx_slot: Some(10),
+    };
+    s.save_settings(&settings).unwrap();
+
+    let loaded = s.load_settings().unwrap();
+    assert!(loaded.stereo_pair);
+    assert_eq!(loaded.pair_side, PairSide::Right);
+    assert_eq!(loaded.left_speaker.fx_slot, Some(9));
+    assert_eq!(loaded.left_speaker.insert_point, InsertPoint::Pre);
+    assert_eq!(loaded.right_speaker.fx_slot, Some(10));
+    assert_eq!(loaded.right_speaker.destination.unwrap().index, 2);
 }
 
 #[test]

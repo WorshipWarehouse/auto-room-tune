@@ -19,8 +19,8 @@ remains as a fallback source.
 
 libwing exposes the RTA through `Meter::Rta`; the app requests it together with
 the selected input channel's meter group and reads the subscription in a
-dedicated thread. The WING sends 120 one-twelfth-octave bands starting at 20 Hz,
-followed by one channel-meter group:
+dedicated thread on its own console connection. The WING sends 120
+one-twelfth-octave bands starting at 20 Hz, followed by one channel-meter group:
 
 ```text
 RTA band word  -> value / 128  dB
@@ -30,6 +30,12 @@ input meter L/R at words 122/123 -> value / 256  dB
 The app converts the 120 bands into the same `SpectrumFrame` the USB analyzer
 produces, so quality checks, averaging and the optimizer are shared. The wireless
 path opens no CoreAudio device and needs no macOS microphone permission.
+
+The meter connection is separate from console control deliberately. In libwing
+1.0.6 every `WingConsole` clone shares one TCP socket, and dropping any clone
+shuts that socket down. A rejected meter subscription or a failed meter read
+would therefore close the control session and surface later as a broken pipe.
+Keeping metering on its own connection means an RTA failure only stops the RTA.
 
 During a measurement the app points the console RTA at the mic input and verifies
 the readback:
@@ -50,9 +56,14 @@ Mic preamp gain is read and written at `/ch/{n}/in/set/$g` (−3…45.5 dB, 0.5 
 steps). Automatic setup targets −26…−8 dB on the selected input meter, raising
 the oscillator level only when the preamp reaches an endpoint. Channel pans use
 `/ch/{n}/pan` (−100…100) and Main 1 balance uses `/main/1/in/set/bal` (−9…9).
-Balance measurement pans every oscillator-fed channel hard left, then hard right,
-averages the mic level, restores the original pans, and offers a confirmed main
-balance write.
+The center-match baseline may also normalize the preamp into that window when
+both sides are outside it; the verified gain is recorded with the sweep, and a
+confirmation restores and holds the baseline gain so its level comparison is
+valid. Center-match measurement pans every oscillator-fed channel hard left, then hard
+right, averages the mic level and response, restores the original pans, and
+offers a confirmed level write. In the speaker-pair workflow it reads both side
+GEQs and proposes one output-trim change (lower the louder side, or raise the
+quieter side); in single-speaker mode it offers the Main 1 balance write.
 
 ## Library
 
@@ -112,7 +123,30 @@ no GEQ band ids, the app:
 5. caches ids per slot and invalidates the cache if a later read reports an
    unknown path or missing node.
 
+Connecting only lists those slots. The app does not read a GEQ until the user
+chooses a target and presses **Read GEQ**; an FX insert may hold any effect, so
+guessing a slot would produce a misleading read error.
+
 No schema generation, model switch or write is involved in discovery.
+
+## Built-in PIA 560 EQ (no FX slot)
+
+On bus, matrix and main strips the app can use the strip's built-in EQ instead
+of an inserted FX GEQ. Slot `0` is an app-level sentinel, never sent to
+`/fx/0`: the controller routes it to `/{ch|bus|mtx|main}/{n}/eq`.
+
+- The model must already be `PIA`, the EQ must be enabled, and mix must be
+  100%. The app reads `mdl`, `on`, `mix`, `gain` and the ten band parameters
+  `31, 63, 125, 250, 500, 1k, 2k, 4k, 8k, 16k` through discovered node ids.
+- `gain` is the PIA output gain, mapped to the app's `trim_db`. The app writes
+  only the ten PIA bands and that gain; it never changes the model, bypass or
+  mix.
+- Writes use the same verified path as a GEQ: re-read the target, compare it
+  with the reviewed state, write changed bands in 0.1 dB steps, read back all
+  ten bands and gain, and restore what this operation changed if verification
+  fails. Snapshots use slot `0`.
+- PIA is single-target only. The stereo center match continues to require
+  separate FX-slot GEQs.
 
 ## Oscillator
 
@@ -162,18 +196,20 @@ measured through one insert cannot be written through another.
    atomically, immediately before the first write (0.13 dB tolerance, including
    trim); refuse if the console changed;
 4. refuse a type change;
-5. quantise each target band to 0.25 dB and skip unchanged bands;
-6. write each band and read it back within tolerance;
-7. on any failure, attempt to restore every band already written, including the
-   failing band, and report aggregate rollback failures;
+5. quantise each target band and the trim to 0.25 dB and skip unchanged values;
+6. write each changed value and read it back within tolerance;
+7. on any failure, attempt to restore every band and the trim already written,
+   including the failing value, and report aggregate rollback failures;
 8. re-read the whole GEQ and verify all 31 bands and trim;
 9. return a receipt containing before/after state and the changed band list.
 
 The UI saves a full snapshot **before** enabling writes, and offers undo of the
 last write plus restore from any snapshot. Restore requires a fresh read of the
 current slot, snapshots that pre-restore state, sends it as the expected state,
-and uses the same verified write path. Trim and insert assignments are never
-touched by AutoEQ.
+and uses the same verified write path. Insert assignments are never touched by
+AutoEQ. The room-correction apply preserves trim; only the explicitly confirmed
+stereo center-match step writes a side's trim, and that write uses the same
+snapshot, stale-state and read-back path.
 
 ## Connection monitoring
 

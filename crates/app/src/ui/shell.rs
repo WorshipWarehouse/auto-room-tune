@@ -41,7 +41,7 @@ impl AutoEqApp {
                         ui,
                         recent,
                         if recent {
-                            format!("RTA LIVE · CH{}", self.settings.mic_channel)
+                            format!("RTA LIVE · CH{}", self.rta_channel_applied)
                         } else {
                             "RTA WAITING".into()
                         },
@@ -221,10 +221,7 @@ impl AutoEqApp {
                 } else {
                     "USB INPUT".into()
                 };
-                let fx = self
-                    .geq_slot
-                    .map(|slot| format!("FX{slot}"))
-                    .unwrap_or_else(|| "GEQ".into());
+                let fx = self.eq_slot_label();
                 let analyser = if self.wants_rta() {
                     "WING RTA"
                 } else {

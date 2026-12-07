@@ -30,6 +30,9 @@ pub struct RtaFrame {
     /// was requested alongside the spectrum.
     pub input_db: f64,
     pub seq: u64,
+    /// WING input channel this subscription is measuring. A frame read just
+    /// before a channel change must not be accepted as the new channel's data.
+    pub channel: u8,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -261,7 +264,7 @@ struct RtaSubscription {
 /// Decode one RTA subscription frame. The console sends 120 RTA words followed
 /// by one ordinary channel-meter group; RTA words are scaled by 128, channel
 /// levels by 256. A short frame is ignored rather than partially decoded.
-fn decode_rta_frame(values: &[i16], seq: u64) -> Option<RtaFrame> {
+fn decode_rta_frame(values: &[i16], seq: u64, channel: u8) -> Option<RtaFrame> {
     if values.len() < 128 {
         return None;
     }
@@ -278,15 +281,15 @@ fn decode_rta_frame(values: &[i16], seq: u64) -> Option<RtaFrame> {
         bands_db,
         input_db,
         seq,
+        channel,
     })
 }
 
 impl RtaSubscription {
-    fn start(console: WingConsole, channel: u8) -> Self {
+    fn start(host: String, channel: u8) -> Self {
         let latest = Arc::new(Mutex::new(None));
         let error = Arc::new(Mutex::new(None));
         let stop = Arc::new(AtomicBool::new(false));
-        let mut console = console;
         let latest_thread = latest.clone();
         let error_thread = error.clone();
         let stop_thread = stop.clone();
@@ -294,17 +297,30 @@ impl RtaSubscription {
         let reader = std::thread::Builder::new()
             .name("wing-rta".into())
             .spawn(move || {
+                // Use a dedicated console connection for metering. In libwing
+                // 1.0.6 every clone shares the control socket, and dropping a
+                // clone shuts that socket down. If the meter subscription ran
+                // on the control connection, a rejected subscription or a
+                // failed meter read would close console control too, surfacing
+                // as a broken pipe on the next liveness check.
+                let mut console = match WingConsole::connect(Some(&host)) {
+                    Ok(console) => console,
+                    Err(e) => {
+                        *error_thread.lock().unwrap() = Some(format!("meter connection: {e}"));
+                        return;
+                    }
+                };
                 if let Err(e) =
                     console.request_meter(&[libwing::Meter::Rta, libwing::Meter::Channel(index)])
                 {
-                    *error_thread.lock().unwrap() = Some(e.to_string());
+                    *error_thread.lock().unwrap() = Some(format!("meter subscription: {e}"));
                     return;
                 }
                 let mut seq = 0u64;
                 while !stop_thread.load(Ordering::Relaxed) {
                     match console.read_meters() {
                         Ok((_id, values)) => {
-                            let Some(frame) = decode_rta_frame(&values, seq + 1) else {
+                            let Some(frame) = decode_rta_frame(&values, seq + 1, channel) else {
                                 continue;
                             };
                             seq += 1;
@@ -348,6 +364,7 @@ pub struct LibwingTransport {
     session: Option<LiveSession>,
     rta: Option<RtaSubscription>,
     rta_channel: u8,
+    host: Option<String>,
 }
 
 impl Default for LibwingTransport {
@@ -356,6 +373,7 @@ impl Default for LibwingTransport {
             session: None,
             rta: None,
             rta_channel: 1,
+            host: None,
         }
     }
 }
@@ -366,6 +384,7 @@ impl LibwingTransport {
             session: None,
             rta: None,
             rta_channel: 1,
+            host: None,
         }
     }
 
@@ -404,14 +423,18 @@ impl WingTransport for LibwingTransport {
         let console = WingConsole::connect(Some(host)).map_err(|e| {
             WingError::Transport(format!("could not open a session with {host}: {e}"))
         })?;
-        self.rta = Some(RtaSubscription::start(console.clone(), self.rta_channel));
         self.session = Some(LiveSession::start(console));
+        self.host = Some(host.to_string());
+        // The RTA subscription starts when the caller supplies its channel.
+        // Opening it here would briefly subscribe the default channel, then
+        // replace it with the configured one on the next command.
         Ok(())
     }
 
     fn disconnect(&mut self) {
         self.rta = None;
         self.session.take();
+        self.host = None;
     }
 
     fn is_connected(&self) -> bool {
@@ -526,12 +549,9 @@ impl WingTransport for LibwingTransport {
     }
 
     fn set_rta_channel(&mut self, channel: u8) -> Result<(), WingError> {
-        let console = self.session()?.console.clone();
-        if self.rta_channel == channel {
-            return Ok(());
-        }
+        let host = self.host.clone().ok_or(WingError::NotConnected)?;
         self.rta_channel = channel;
-        self.rta = Some(RtaSubscription::start(console, channel));
+        self.rta = Some(RtaSubscription::start(host, channel));
         Ok(())
     }
 
@@ -554,8 +574,9 @@ mod tests {
         values[121] = i16::MAX;
         values[122] = -4096; // -16 dB at /256
         values[123] = -8192; // -32 dB
-        let frame = decode_rta_frame(&values, 9).expect("full frame decodes");
+        let frame = decode_rta_frame(&values, 9, 7).expect("full frame decodes");
         assert_eq!(frame.seq, 9);
+        assert_eq!(frame.channel, 7);
         assert_eq!(frame.bands_db.len(), 120);
         assert!((frame.bands_db[0] + 60.0).abs() < 1e-9);
         assert!((frame.input_db + 16.0).abs() < 1e-9);
@@ -563,7 +584,7 @@ mod tests {
 
     #[test]
     fn ignores_short_rta_frames() {
-        assert!(decode_rta_frame(&vec![0; 120], 1).is_none());
-        assert!(decode_rta_frame(&vec![0; 127], 1).is_none());
+        assert!(decode_rta_frame(&vec![0; 120], 1, 1).is_none());
+        assert!(decode_rta_frame(&vec![0; 127], 1, 1).is_none());
     }
 }

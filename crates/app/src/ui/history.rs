@@ -53,8 +53,12 @@ impl AutoEqApp {
                 ui.label(RichText::new("LAST WRITE").size(9.5).strong().color(OK));
                 ui.label(
                     RichText::new(format!(
-                        "FX{} via {} {} · {} band(s) changed · undo available",
-                        receipt.slot,
+                        "{} via {} {} · {} band(s) changed · undo available",
+                        if receipt.slot == crate::PIA_SLOT {
+                            "PIA 560".to_string()
+                        } else {
+                            format!("FX{}", receipt.slot)
+                        },
                         receipt.destination,
                         receipt.point,
                         receipt.bands_written.len()
@@ -139,9 +143,13 @@ impl AutoEqApp {
                 ui.horizontal(|ui| {
                     ui.label(
                         RichText::new(format!(
-                            "{} · FX{} · {} · {}",
+                            "{} · {} · {} · {}",
                             fmt_date(snapshot.created_epoch_s),
-                            snapshot.slot,
+                            if snapshot.slot == crate::PIA_SLOT {
+                                "PIA 560".to_string()
+                            } else {
+                                format!("FX{}", snapshot.slot)
+                            },
                             snapshot.state.kind.label(),
                             snapshot.note
                         ))
@@ -183,10 +191,14 @@ impl AutoEqApp {
                 ui.horizontal(|ui| {
                     ui.label(
                         RichText::new(format!(
-                            "{} · {} · FX{} · RMS {:.2} → {:.2} dB · {}",
+                            "{} · {} · {} · RMS {:.2} → {:.2} dB · {}",
                             fmt_date(record.created_epoch_s),
                             record.target_name,
-                            record.slot,
+                            if record.slot == crate::PIA_SLOT {
+                                "PIA 560".to_string()
+                            } else {
+                                format!("FX{}", record.slot)
+                            },
                             record.rms_before_db,
                             record.rms_after_db,
                             if record.applied {

@@ -23,6 +23,9 @@
 use serde::{Deserialize, Serialize};
 
 pub const BAND_COUNT: usize = 31;
+/// The PIA 560 emulates an API 560: ten fixed octave bands from 31 Hz to
+/// 16 kHz. WING exposes it only on bus, matrix and main strips.
+pub const PIA_BAND_COUNT: usize = 10;
 /// The WING's own GEQ/digital domain sample rate.
 pub const GEQ_SAMPLE_RATE: f64 = 48_000.0;
 pub const MIN_GAIN_DB: f64 = -15.0;
@@ -49,12 +52,24 @@ pub const BAND_LABELS: [&str; BAND_COUNT] = [
     "10k", "12.5k", "16k", "20k",
 ];
 
+/// Indices into the 31-band grid for the ten PIA 560 centres. The grid already
+/// contains every PIA centre, so the app keeps one state type and optimizer.
+pub const PIA_BAND_INDICES: [usize; PIA_BAND_COUNT] = [2, 5, 8, 11, 14, 17, 20, 23, 26, 29];
+pub const PIA_BAND_PARAMS: [&str; PIA_BAND_COUNT] = [
+    "31", "63", "125", "250", "500", "1k", "2k", "4k", "8k", "16k",
+];
+pub const PIA_BAND_LABELS: [&str; PIA_BAND_COUNT] = [
+    "31", "63", "125", "250", "500", "1k", "2k", "4k", "8k", "16k",
+];
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum GeqType {
     #[serde(rename = "STD")]
     Standard,
     #[serde(rename = "TRU")]
     TrueCurve,
+    #[serde(rename = "PIA")]
+    Pia560,
 }
 
 impl Default for GeqType {
@@ -68,6 +83,7 @@ impl GeqType {
         match self {
             GeqType::Standard => "STD",
             GeqType::TrueCurve => "TRU",
+            GeqType::Pia560 => "PIA",
         }
     }
 
@@ -75,6 +91,7 @@ impl GeqType {
         match token.trim().to_ascii_uppercase().as_str() {
             "STD" | "STANDARD" => Some(GeqType::Standard),
             "TRU" | "TRUE" | "TRUE CURVE" => Some(GeqType::TrueCurve),
+            "PIA" | "PIA 560" | "PIA560" => Some(GeqType::Pia560),
             _ => None,
         }
     }
@@ -83,9 +100,43 @@ impl GeqType {
         match self {
             GeqType::Standard => "Standard GEQ",
             GeqType::TrueCurve => "True Curve",
+            GeqType::Pia560 => "PIA 560",
+        }
+    }
+
+    pub fn band_indices(self) -> &'static [usize] {
+        match self {
+            GeqType::Pia560 => &PIA_BAND_INDICES,
+            _ => &ALL_BAND_INDICES,
+        }
+    }
+
+    pub fn min_gain_db(self) -> f64 {
+        match self {
+            GeqType::Pia560 => -12.0,
+            _ => MIN_GAIN_DB,
+        }
+    }
+
+    pub fn max_gain_db(self) -> f64 {
+        match self {
+            GeqType::Pia560 => 12.0,
+            _ => MAX_GAIN_DB,
+        }
+    }
+
+    pub fn gain_step_db(self) -> f64 {
+        match self {
+            GeqType::Pia560 => 0.1,
+            _ => GAIN_STEP_DB,
         }
     }
 }
+
+const ALL_BAND_INDICES: [usize; BAND_COUNT] = [
+    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25,
+    26, 27, 28, 29, 30,
+];
 
 /// A complete snapshot of one GEQ effect.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -93,8 +144,10 @@ pub struct GeqState {
     pub gains_db: [f64; BAND_COUNT],
     #[serde(default)]
     pub kind: GeqType,
-    /// Overall output trim of the effect. Read and restored, never adjusted by
-    /// AutoEQ: it changes loudness, not response shape.
+    /// Overall output trim of the effect. Read and restored with snapshots. Room
+    /// correction preserves it; only the explicitly confirmed stereo center-
+    /// match step changes one side's trim, because it changes loudness rather
+    /// than response shape.
     #[serde(default)]
     pub trim_db: f64,
 }
@@ -128,22 +181,29 @@ impl GeqState {
     }
 
     pub fn clamp(&mut self) {
-        for g in &mut self.gains_db {
+        let active = self.kind.band_indices();
+        for (i, g) in self.gains_db.iter_mut().enumerate() {
             if !g.is_finite() {
                 *g = 0.0;
+            } else if !active.contains(&i) {
+                *g = 0.0;
             } else {
-                *g = g.clamp(MIN_GAIN_DB, MAX_GAIN_DB);
+                *g = g.clamp(self.kind.min_gain_db(), self.kind.max_gain_db());
             }
         }
         if !self.trim_db.is_finite() {
             self.trim_db = 0.0;
+        } else if self.kind == GeqType::Pia560 {
+            self.trim_db = self.trim_db.clamp(-12.0, 12.0);
         }
     }
 
     pub fn quantized(&self) -> Self {
         let mut out = self.clone();
-        for g in &mut out.gains_db {
-            *g = quantize_gain(*g);
+        for (i, g) in out.gains_db.iter_mut().enumerate() {
+            if self.kind.band_indices().contains(&i) {
+                *g = quantize_gain_for(*g, self.kind);
+            }
         }
         out
     }
@@ -182,13 +242,19 @@ impl GeqState {
 
 /// Round to the console's 0.25 dB parameter step.
 pub fn quantize_gain(gain_db: f64) -> f64 {
-    let stepped = (gain_db / GAIN_STEP_DB).round() * GAIN_STEP_DB;
-    let clamped = stepped.clamp(MIN_GAIN_DB, MAX_GAIN_DB);
+    quantize_gain_for(gain_db, GeqType::Standard)
+}
+
+pub fn quantize_gain_for(gain_db: f64, kind: GeqType) -> f64 {
+    let step = kind.gain_step_db();
+    let stepped = (gain_db / step).round() * step;
+    let clamped = stepped.clamp(kind.min_gain_db(), kind.max_gain_db());
     // Normalise -0.0 so snapshots and comparisons are stable.
     if clamped == 0.0 {
         0.0
     } else {
-        clamped
+        // The 0.1 dB PIA step accumulates binary noise (3 * 0.1 != 0.3).
+        (clamped * 1000.0).round() / 1000.0
     }
 }
 
@@ -238,6 +304,21 @@ impl GeqModel {
             GeqType::TrueCurve => frequencies
                 .iter()
                 .map(|&f| self.true_curve_response(state, f))
+                .collect(),
+            GeqType::Pia560 => frequencies
+                .iter()
+                .map(|&f| {
+                    let mut h = Complex::ONE;
+                    for &i in &PIA_BAND_INDICES {
+                        h = h * self.band_complex_at(
+                            BAND_CENTERS_HZ[i],
+                            1.414,
+                            state.gains_db[i],
+                            f,
+                        );
+                    }
+                    20.0 * h.norm().max(1e-12).log10()
+                })
                 .collect(),
         }
     }
@@ -300,17 +381,43 @@ impl GeqModel {
                 .iter()
                 .map(|&f| self.interpolation_weights(f))
                 .collect(),
+            GeqType::Pia560 => frequencies
+                .iter()
+                .map(|&f| {
+                    std::array::from_fn(|i| {
+                        if PIA_BAND_INDICES.contains(&i) {
+                            self.band_response_at(BAND_CENTERS_HZ[i], 1.414, 1.0, f)
+                        } else {
+                            0.0
+                        }
+                    })
+                })
+                .collect(),
         }
     }
 
     fn band_complex(&self, band: usize, gain_db: f64, f: f64) -> Complex {
+        self.band_complex_at(BAND_CENTERS_HZ[band], self.q, gain_db, f)
+    }
+
+    fn band_response_at(&self, f0: f64, q: f64, gain_db: f64, f: f64) -> f64 {
+        if gain_db.abs() < 1e-12 {
+            return 0.0;
+        }
+        20.0 * self
+            .band_complex_at(f0, q, gain_db, f)
+            .norm()
+            .max(1e-12)
+            .log10()
+    }
+
+    fn band_complex_at(&self, f0: f64, q: f64, gain_db: f64, f: f64) -> Complex {
         if gain_db.abs() < 1e-12 {
             return Complex::ONE;
         }
-        let f0 = BAND_CENTERS_HZ[band];
         let a = 10f64.powf(gain_db / 40.0);
         let w0 = std::f64::consts::TAU * f0 / self.sample_rate;
-        let alpha = w0.sin() / (2.0 * self.q);
+        let alpha = w0.sin() / (2.0 * q);
         let cw = w0.cos();
         let (b0, b1, b2) = (1.0 + alpha * a, -2.0 * cw, 1.0 - alpha * a);
         let (a0, a1, a2) = (1.0 + alpha / a, -2.0 * cw, 1.0 - alpha / a);
@@ -521,5 +628,26 @@ mod tests {
         assert_eq!(g.len(), 200);
         assert!((g[0] - 40.0).abs() < 1e-9);
         assert!((g[199] - 16_000.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn pia_560_uses_only_its_ten_octave_bands() {
+        let model = GeqModel::default();
+        for (band, &index) in PIA_BAND_INDICES.iter().enumerate() {
+            let mut state = GeqState::flat(GeqType::Pia560);
+            state.gains_db[index] = 6.0;
+            let f = BAND_CENTERS_HZ[index];
+            let response = model.response_db(&state, &[f])[0];
+            assert!(
+                (response - 6.0).abs() < 0.01,
+                "PIA band {band} at {f} Hz: {response}"
+            );
+        }
+        let mut stray = GeqState::flat(GeqType::Pia560);
+        stray.gains_db[3] = 6.0;
+        stray.clamp();
+        assert_eq!(stray.gains_db[3], 0.0);
+        assert_eq!(quantize_gain_for(0.26, GeqType::Pia560), 0.3);
+        assert_eq!(quantize_gain_for(13.0, GeqType::Pia560), 12.0);
     }
 }

@@ -5,7 +5,7 @@ use egui::*;
 
 impl AutoEqApp {
     pub(crate) fn target_editor_window(&mut self, ctx: &egui::Context) {
-        if !self.target_editor_open {
+        if !self.target_editor_open || self.run_active() {
             return;
         }
         let mut open = true;
@@ -131,6 +131,20 @@ impl AutoEqApp {
         ui.add_space(8.0);
         card(ui, "Import / export", |ui| {
             ui.horizontal(|ui| {
+                if ui
+                    .add(accent_button("Choose CSV…"))
+                    .on_hover_text("Pick a target curve with the macOS file dialog")
+                    .clicked()
+                {
+                    self.pick_curve_file();
+                }
+                ui.label(
+                    RichText::new("or drag a .csv anywhere onto this window")
+                        .size(10.5)
+                        .color(MUTED),
+                );
+            });
+            ui.horizontal(|ui| {
                 ui.label("CSV path");
                 ui.add(
                     egui::TextEdit::singleline(&mut self.import_path)
@@ -141,6 +155,14 @@ impl AutoEqApp {
                     self.import_curve();
                 }
             });
+            ui.label(
+                RichText::new(
+                    "An imported curve is saved to the curve library and made the active target \
+                     immediately. Export writes the current draft.",
+                )
+                .size(10.5)
+                .color(MUTED),
+            );
             ui.horizontal(|ui| {
                 ui.label("CSV path");
                 ui.add(
@@ -155,7 +177,8 @@ impl AutoEqApp {
             ui.label(
                 RichText::new(
                     "CSV is the source format. Microphone calibration is a separate file with \
-                     the opposite sign convention.",
+                     the opposite sign convention. Re-importing the same filename updates that \
+                     saved curve.",
                 )
                 .size(11.0)
                 .color(MUTED),
