@@ -207,6 +207,14 @@ impl MockTransport {
     }
 
     fn add_pia(&mut self, eq_path: &str) {
+        self.add_pia_with_gain(eq_path, true);
+    }
+
+    pub fn add_pia_without_gain(&mut self, eq_path: &str) {
+        self.add_pia_with_gain(eq_path, false);
+    }
+
+    fn add_pia_with_gain(&mut self, eq_path: &str, with_gain: bool) {
         let eq_id = self.add_node(eq_path, NodeValue::Float(0.0));
         let mdl_id = self.next_id;
         self.add_node(&format!("{eq_path}/mdl"), NodeValue::Text("PIA".into()));
@@ -240,7 +248,9 @@ impl MockTransport {
             id
         };
         add_float("mix", 100.0, 0.0, 125.0);
-        add_float("gain", 0.0, -12.0, 12.0);
+        if with_gain {
+            add_float("gain", 0.0, -12.0, 12.0);
+        }
         for band in geq::PIA_BAND_PARAMS {
             add_float(band, 0.0, -12.0, 12.0);
         }

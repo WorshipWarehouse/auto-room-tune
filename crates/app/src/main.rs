@@ -2049,7 +2049,7 @@ impl AutoEqApp {
             let profile = self.sanitize_speaker_profile(self.settings.left_speaker.clone());
             self.settings.left_speaker = profile.clone();
             self.apply_speaker_profile(profile);
-            self.ok("Stereo L/R mode on. Tune and solo the left speaker first.");
+            self.ok("Stereo L/R mode on. Isolate the left speaker first (solo or mute the right).");
         } else {
             self.save_active_speaker_profile();
             self.settings.stereo_pair = false;
@@ -2117,11 +2117,6 @@ impl AutoEqApp {
             Some(side) => format!("Steering the test noise to the {} speaker…", side.label()),
             None => "Restoring the original speaker pans…".into(),
         });
-    }
-
-    fn stereo_solo_ready(&self) -> bool {
-        !self.settings.stereo_pair
-            || (!self.solo_pending && self.solo_side == Some(self.settings.pair_side))
     }
 
     fn pair_bindings(&self) -> Result<(SideBinding, SideBinding), String> {

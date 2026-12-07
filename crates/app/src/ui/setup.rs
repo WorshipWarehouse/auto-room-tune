@@ -1086,14 +1086,7 @@ impl AutoEqApp {
                 self.tab = Tab::Start;
             }
             if !self.can_auto_tune() {
-                let hint = if self.settings.stereo_pair && !self.stereo_solo_ready() {
-                    format!(
-                        "Solo the {} speaker and read its GEQ before tuning.",
-                        self.settings.pair_side.label().to_lowercase()
-                    )
-                } else {
-                    "Read the GEQ and wait for the wireless RTA to finish setup.".into()
-                };
+                let hint = "Read the GEQ and wait for the wireless RTA to finish setup.";
                 ui.label(RichText::new(hint).size(9.5).color(MUTED));
             }
         });
@@ -1165,8 +1158,9 @@ impl AutoEqApp {
             });
             ui.label(
                 RichText::new(format!(
-                    "Tuning the {} side. Read its GEQ, then solo it before starting the tune. \
-                     Switch sides after the result is written.",
+                    "Tuning the {} side. Read its GEQ. Solo it if the console supports it, or \
+                     mute the other speaker on the WING. Switch sides after the result is \
+                     written.",
                     active.label()
                 ))
                 .size(10.0)
@@ -1222,8 +1216,8 @@ impl AutoEqApp {
             } else {
                 ui.label(
                     RichText::new(
-                        "Both sides are audible. Solo one side before tuning it so the mic only \
-                         hears that speaker.",
+                        "Both sides are audible. Solo one side or mute the other speaker on the \
+                         WING so the mic only hears the selected speaker.",
                     )
                     .size(10.0)
                     .color(MUTED),
@@ -1240,15 +1234,15 @@ impl AutoEqApp {
                     .color(DANGER),
                 );
             }
-            if !self.stereo_solo_ready() && !self.solo_pending && other_live.is_none() {
+            if self.solo_side.is_none() && !self.solo_pending && other_live.is_none() {
                 ui.label(
                     RichText::new(format!(
-                        "Solo {} before starting its tune. The correction must not include the \
-                         other speaker.",
-                        active.label()
+                        "No app solo is active. Make sure only the {} speaker is audible before \
+                         tuning; muting the other speaker on the WING is fine.",
+                        active.label().to_lowercase()
                     ))
                     .size(10.0)
-                    .color(WARN),
+                    .color(MUTED),
                 );
             }
         });

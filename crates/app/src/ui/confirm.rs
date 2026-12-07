@@ -73,14 +73,17 @@ impl AutoEqApp {
                     checklist(ui, "Destination selected", self.destination.is_some());
                     checklist(ui, "31-band GEQ read", self.geq_current.is_some());
                     checklist(ui, "Goal valid", self.target.validate().is_ok());
+                    ui.add_space(8.0);
                     if self.settings.stereo_pair {
-                        checklist(
-                            ui,
-                            &format!("{} speaker soloed", self.settings.pair_side.label()),
-                            self.solo_side == Some(self.settings.pair_side),
+                        ui.label(
+                            RichText::new(
+                                "Make sure only the selected speaker is audible — use solo or \
+                                 mute the other speaker on the WING.",
+                            )
+                            .size(10.5)
+                            .color(MUTED),
                         );
                     }
-                    ui.add_space(8.0);
                     ui.label(
                         RichText::new(format!(
                             "The app will take over the WING input gain, oscillator level and RTA \

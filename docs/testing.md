@@ -7,7 +7,7 @@ cd wing-autoeq
 cargo test --workspace
 ```
 
-Current result: **140 passed, 0 failed**.
+Current result: **141 passed, 0 failed**.
 
 | Area | Tests | What is covered |
 |---|---:|---|
@@ -19,7 +19,7 @@ Current result: **140 passed, 0 failed**.
 | `optimizer` | 14 | error metrics, smoothing, limits, nulls, prediction, PIA active-band constraint |
 | `storage` | 12 | settings, curves, measurements, snapshots, pair profiles, atomic files, IDs |
 | `target-curves` | 8 | interpolation, CSV, validation, editing |
-| `wing-controller` | 25 | mock discovery, inventory, GEQ mapping, built-in PIA 560 read/write, read-only gate, stale-state refusal for apply/restore, verified writes, trim writes, rollback, oscillator, RTA decoding |
+| `wing-controller` | 26 | mock discovery, inventory, GEQ mapping, built-in PIA 560 read/write, PIA without an output gain, read-only gate, stale-state refusal for apply/restore, verified writes, trim writes, rollback, oscillator, RTA decoding |
 
 The mock console is compiled only under `#[cfg(test)]`; it cannot appear in the
 running application. There is no demo mode and no synthetic "live" data.

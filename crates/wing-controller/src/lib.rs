@@ -272,7 +272,8 @@ struct PiaNodes {
     mdl_id: i32,
     on_id: i32,
     mix_id: i32,
-    gain_id: i32,
+    /// Some PIA EQs (for example Main 2) do not expose an output gain.
+    gain_id: Option<i32>,
     band_ids: [i32; PIA_BAND_COUNT],
 }
 
@@ -548,10 +549,7 @@ impl<T: WingTransport> WingController<T> {
             destination: dest.to_string(),
             reason: "the built-in EQ has no mix parameter".into(),
         })?;
-        let gain_id = find("gain").ok_or_else(|| WingError::PiaUnavailable {
-            destination: dest.to_string(),
-            reason: "the PIA 560 has no output gain".into(),
-        })?;
+        let gain_id = find("gain");
         let mut band_ids = [0i32; PIA_BAND_COUNT];
         let mut missing = Vec::new();
         for (i, param) in PIA_BAND_PARAMS.iter().enumerate() {
@@ -649,11 +647,10 @@ impl<T: WingTransport> WingController<T> {
                 .ok_or_else(|| WingError::InvalidValue("PIA band is not numeric".into()))?;
             gains[index] = quantize_gain_for(raw, GeqType::Pia560);
         }
-        let trim = self
-            .transport
-            .read_value(nodes.gain_id)?
-            .as_f64()
-            .unwrap_or(0.0);
+        let trim = match nodes.gain_id {
+            Some(id) => self.transport.read_value(id)?.as_f64().unwrap_or(0.0),
+            None => 0.0,
+        };
         let mut state = GeqState::from_gains(gains, GeqType::Pia560);
         state.trim_db = quantize_gain_for(trim, GeqType::Pia560);
         Ok(state)
@@ -963,6 +960,16 @@ impl<T: WingTransport> WingController<T> {
         proposed: &GeqState,
     ) -> Result<GeqWriteReceipt, WingError> {
         let nodes = self.verify_pia(dest)?;
+        let trim = quantize_gain_for(proposed.trim_db, GeqType::Pia560);
+        let trim_changing = (trim - before.trim_db).abs() >= 0.05;
+        if trim_changing && nodes.gain_id.is_none() {
+            return Err(WingError::PiaUnavailable {
+                destination: dest.to_string(),
+                reason: "this built-in EQ has no output gain to adjust; the band correction \
+                         can still be applied"
+                    .into(),
+            });
+        }
         let mut written = Vec::new();
         for (band, &index) in PIA_BAND_INDICES.iter().enumerate() {
             let target = quantize_gain_for(proposed.gains_db[index], GeqType::Pia560);
@@ -989,10 +996,9 @@ impl<T: WingTransport> WingController<T> {
             }
         }
 
-        let trim = quantize_gain_for(proposed.trim_db, GeqType::Pia560);
-        let trim_changing = (trim - before.trim_db).abs() >= 0.05;
         if trim_changing {
-            if let Err(e) = self.write_float_verified(nodes.gain_id, trim, 0.06, "PIA 560 gain") {
+            let gain_id = nodes.gain_id.expect("trim changes require an output gain");
+            if let Err(e) = self.write_float_verified(gain_id, trim, 0.06, "PIA 560 gain") {
                 let rollback = self.rollback_pia_summary(&nodes, &before, &written, true);
                 return Err(WingError::WriteFailed {
                     parameter: format!("PIA 560 gain on {dest}"),
@@ -1084,13 +1090,15 @@ impl<T: WingTransport> WingController<T> {
             }
         }
         if restore_trim {
-            if let Err(e) = self.write_float_verified(
-                nodes.gain_id,
-                before.trim_db,
-                0.06,
-                "rollback PIA 560 gain",
-            ) {
-                failures.push(e.to_string());
+            if let Some(gain_id) = nodes.gain_id {
+                if let Err(e) = self.write_float_verified(
+                    gain_id,
+                    before.trim_db,
+                    0.06,
+                    "rollback PIA 560 gain",
+                ) {
+                    failures.push(e.to_string());
+                }
             }
         }
         if failures.is_empty() {

@@ -103,7 +103,6 @@ impl AutoEqApp {
         self.can_measure()
             && self.target.validate().is_ok()
             && self.rta_live()
-            && self.stereo_solo_ready()
             && self.live_other_oscillator().is_none()
             && !self.balance_running
             && !self.awaiting_apply
@@ -125,18 +124,10 @@ impl AutoEqApp {
 
     pub(crate) fn begin_auto_tune(&mut self) {
         if !self.can_auto_tune() {
-            if self.settings.stereo_pair && !self.stereo_solo_ready() {
-                self.error(format!(
-                    "Solo the {} speaker before tuning it. Without a solo, both speakers feed \
-                     the microphone and the correction would be wrong.",
-                    self.settings.pair_side.label()
-                ));
-            } else {
-                self.error(
-                    "Automatic tune needs a connected WING, a streaming RTA, a selected GEQ and a \
-                     destination. Finish Setup first.",
-                );
-            }
+            self.error(
+                "Automatic tune needs a connected WING, a streaming RTA, a selected GEQ and a \
+                 destination. Finish Setup first.",
+            );
             return;
         }
         let run_id = self.next_auto_id;

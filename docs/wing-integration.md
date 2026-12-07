@@ -138,13 +138,16 @@ of an inserted FX GEQ. Slot `0` is an app-level sentinel, never sent to
 - The model must already be `PIA`, the EQ must be enabled, and mix must be
   100%. The app reads `mdl`, `on`, `mix`, `gain` and the ten band parameters
   `31, 63, 125, 250, 500, 1k, 2k, 4k, 8k, 16k` through discovered node ids.
-- `gain` is the PIA output gain, mapped to the app's `trim_db`. The app writes
-  only the ten PIA bands and that gain; it never changes the model, bypass or
-  mix.
+- `gain` is the PIA output gain, mapped to the app's `trim_db`. Some strips
+  (for example Main 2) have no `gain` node; the app then treats the trim as a
+  fixed 0 dB and still reads and writes all ten bands.
+- The app writes only the ten PIA bands and, where the strip has one, that
+  gain; it never changes the model, bypass or mix. An explicit trim change on
+  a strip without a gain node is refused before anything is written.
 - Writes use the same verified path as a GEQ: re-read the target, compare it
   with the reviewed state, write changed bands in 0.1 dB steps, read back all
-  ten bands and gain, and restore what this operation changed if verification
-  fails. Snapshots use slot `0`.
+  ten bands (and the gain where present), and restore what this operation
+  changed if verification fails. Snapshots use slot `0`.
 - PIA is single-target only. The stereo center match continues to require
   separate FX-slot GEQs.
 

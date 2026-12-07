@@ -304,8 +304,9 @@ impl AutoEqApp {
                     ui.add_space(8.0);
                     ui.label(
                         RichText::new(format!(
-                            "{} speaker done. Next: Setup → switch to the other speaker, solo it, read \
-                             its GEQ, and tune. Then choose Both and run the center match.",
+                            "{} speaker done. Next: Setup → switch to the other speaker, isolate it \
+                             (solo or mute the other speaker), read its GEQ, and tune. Then choose \
+                             Both and run the center match.",
                             self.settings.pair_side.label()
                         ))
                         .size(10.5)
@@ -390,13 +391,6 @@ impl AutoEqApp {
                         checklist(ui, "RTA stream", self.rta_live());
                         checklist(ui, "GEQ read", self.geq_current.is_some());
                         checklist(ui, "Target", self.destination.is_some());
-                        if self.settings.stereo_pair {
-                            checklist(
-                                ui,
-                                &format!("{} solo", self.settings.pair_side.label()),
-                                self.solo_side == Some(self.settings.pair_side),
-                            );
-                        }
                         checklist(
                             ui,
                             "Other OSC muted",

@@ -204,6 +204,35 @@ fn pia_is_refused_on_a_channel_strip() {
 }
 
 #[test]
+fn pia_without_output_gain_still_reads_and_writes_bands() {
+    let mut c = controller();
+    c.transport_mut().add_pia_without_gain("/main/2/eq");
+    let dest = Destination::new(StripKind::Main, 2);
+    let before = c.read_geq_at(0, dest).unwrap();
+    assert_eq!(before.kind, GeqType::Pia560);
+    assert!(before.is_flat());
+    assert_eq!(before.trim_db, 0.0);
+
+    c.set_writes_enabled(true);
+    let mut proposed = before.clone();
+    proposed.gains_db[2] = 2.0;
+    let receipt = c
+        .apply_geq_verified(0, &before, &proposed, dest, InsertPoint::Post)
+        .unwrap();
+    assert_eq!(receipt.bands_written, vec![2]);
+    assert!((receipt.after.gains_db[2] - 2.0).abs() < 1e-9);
+    assert_eq!(receipt.after.trim_db, 0.0);
+
+    let mut trim_change = before.clone();
+    trim_change.trim_db = 1.0;
+    assert!(matches!(
+        c.apply_geq_verified(0, &receipt.after, &trim_change, dest, InsertPoint::Post)
+            .unwrap_err(),
+        WingError::PiaUnavailable { .. }
+    ));
+}
+
+#[test]
 fn writes_are_disabled_by_default() {
     let mut c = controller();
     let err = c
