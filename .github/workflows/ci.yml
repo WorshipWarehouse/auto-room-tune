@@ -16,7 +16,8 @@ concurrency:
 jobs:
   test:
     name: Format, lint, test, self-test, release build
-    runs-on: macos-14
+    # macos-14 was retired on 2026-11-02 and is cancelled at queue time.
+    runs-on: macos-15
     timeout-minutes: 45
     steps:
       - name: Check out

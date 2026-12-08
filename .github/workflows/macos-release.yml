@@ -11,7 +11,8 @@ permissions:
 
 jobs:
   build:
-    runs-on: macos-14
+    # macos-14 was retired on 2026-11-02 and is cancelled at queue time.
+    runs-on: macos-15
     env:
       APP_NAME: "WING AutoEQ"
       MACOS_CERT_P12: ${{ secrets.MACOS_CERT_P12 }}
