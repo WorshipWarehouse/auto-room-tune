@@ -151,6 +151,27 @@ of an inserted FX GEQ. Slot `0` is an app-level sentinel, never sent to
 - PIA is single-target only. The stereo center match continues to require
   separate FX-slot GEQs.
 
+## Measurement isolation (mutes, not solos)
+
+A measurement must hear only the speaker under test. Soloing a channel is not
+available on every routing, so the app isolates with mutes instead:
+
+- Every input channel in `1..=48` with a `/ch/{n}/mute` node is muted, except
+  the reference-mic input and every channel the oscillator is routed to.
+- Every aux, bus, main and matrix strip in the inventory is muted, except the
+  selected destination strip.
+- The pre-change state of each strip the app changes is snapshotted first. Only
+  strips that were live are touched, so a channel the operator had already
+  muted stays muted on restore. Every write is read back.
+- The snapshot is restored on completion, Stop, a failed preparation or
+  measurement, an automatic-run cleanup, disconnect and quit. A second
+  automatic pass keeps the existing snapshot rather than re-capturing the
+  app's own mutes.
+
+Each measurement also starts with a two-second signal-off floor captured after
+the console is isolated and before the test noise starts, so the SNR it reports
+uses the same input, preamp, calibration and RTA configuration as the capture.
+
 ## Oscillator
 
 The guided measurement uses the WING oscillator:

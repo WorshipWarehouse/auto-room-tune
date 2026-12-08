@@ -31,6 +31,17 @@ impl Drop for TempDir {
     }
 }
 
+#[test]
+fn older_quality_records_default_the_spatial_fields() {
+    let mut value = serde_json::to_value(QualityReport::default()).unwrap();
+    let object = value.as_object_mut().unwrap();
+    object.remove("position_count");
+    object.remove("spatial_spread_db");
+    let quality: QualityReport = serde_json::from_value(value).unwrap();
+    assert_eq!(quality.position_count, 0);
+    assert_eq!(quality.spatial_spread_db, 0.0);
+}
+
 fn storage() -> (TempDir, Storage) {
     let dir = TempDir::new();
     let storage = Storage::open(&dir.0).unwrap();

@@ -12,7 +12,7 @@ use crate::quality::{QualityIssue, QualityReport};
 use crate::response::{FrequencyResponse, ResponsePoint};
 use crate::{to_db_from_power, MeasurementError};
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct MeasurementConfig {
     /// Requested averaging time. Finalisation also enforces a minimum.
     pub averaging_seconds: f64,
@@ -351,6 +351,12 @@ impl MeasurementSession {
             stalled_blocks: self.stalled_blocks,
             issues,
             calibration: self.calibration.clone(),
+            position_count: 1,
+            spatial_spread_db: 0.0,
+            noise_floor_dbfs: None,
+            snr_worst_db: None,
+            snr_median_db: None,
+            snr_worst_frequency_hz: None,
         };
 
         // The result is returned even when unusable: the UI must be able to

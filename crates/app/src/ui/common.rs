@@ -3,67 +3,315 @@ use eframe::egui;
 use egui::*;
 
 pub(crate) fn configure_style(ctx: &egui::Context) {
+    // The console is a dark surface. Pin the preference so a Mac in light mode
+    // does not put light native chrome and popups around a dark app.
+    ctx.set_theme(egui::Theme::Dark);
     let mut visuals = egui::Visuals::dark();
     visuals.panel_fill = BG;
     visuals.window_fill = PANEL;
-    visuals.extreme_bg_color = Color32::from_rgb(9, 12, 16);
+    visuals.extreme_bg_color = BG;
     visuals.faint_bg_color = PANEL_ALT;
-    visuals.selection.bg_fill = ACCENT_DARK;
+    visuals.selection.bg_fill = ACCENT_SOFT;
     visuals.selection.stroke = Stroke::new(1.0, ACCENT);
     visuals.hyperlink_color = ACCENT;
     visuals.override_text_color = Some(TEXT);
+    // egui's default caret is pale blue; a blue caret would be the one
+    // non-WING colour left in the app.
+    visuals.text_cursor.stroke = Stroke::new(2.0, ACCENT);
     visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0, BORDER);
-    visuals.widgets.inactive.bg_fill = Color32::from_rgb(30, 37, 45);
+    visuals.widgets.inactive.bg_fill = FIELD;
     visuals.widgets.inactive.weak_bg_fill = PANEL_ALT;
-    visuals.widgets.hovered.bg_fill = Color32::from_rgb(38, 47, 57);
+    visuals.widgets.hovered.bg_fill = FIELD_HOVER;
     visuals.widgets.active.bg_fill = ACCENT_DARK;
+    visuals.widgets.active.weak_bg_fill = ACCENT_SOFT;
+    // Dialogs and menus are WING panels too: warm-bordered, set on the same
+    // graphite and rounded like the cards behind them.
+    visuals.window_corner_radius = egui::CornerRadius::same(RADIUS_CARD as u8);
+    visuals.menu_corner_radius = egui::CornerRadius::same(RADIUS_NAV as u8);
+    visuals.window_stroke = Stroke::new(1.0, BORDER);
+    visuals.window_shadow = egui::Shadow {
+        offset: [0, 12],
+        blur: 28,
+        spread: 0,
+        color: Color32::from_black_alpha(160),
+    };
+    visuals.popup_shadow = egui::Shadow {
+        offset: [0, 8],
+        blur: 20,
+        spread: 0,
+        color: Color32::from_black_alpha(140),
+    };
+    // One radius family for interactive controls: 8 px fields and buttons,
+    // with cards at 12 px. Keeping controls on a smaller radius than their
+    // container is what makes a rounded interface look drawn rather than
+    // inflated.
+    visuals.widgets.noninteractive.corner_radius = egui::CornerRadius::same(RADIUS_CONTROL as u8);
+    visuals.widgets.inactive.corner_radius = egui::CornerRadius::same(RADIUS_CONTROL as u8);
+    visuals.widgets.hovered.corner_radius = egui::CornerRadius::same(RADIUS_CONTROL as u8);
+    visuals.widgets.active.corner_radius = egui::CornerRadius::same(RADIUS_CONTROL as u8);
     ctx.set_visuals(visuals.clone());
     ctx.all_styles_mut(move |style| {
         style.visuals = visuals.clone();
-        style.spacing.item_spacing = Vec2::new(10.0, 8.0);
-        style.spacing.button_padding = Vec2::new(13.0, 7.0);
-        style.spacing.interact_size.y = 28.0;
+        // One type scale for the whole app. Nine-pixel body copy is what a
+        // console skin does; a first-time operator needs readable prose.
+        style.text_styles = [
+            (egui::TextStyle::Heading, FontId::proportional(20.0)),
+            (egui::TextStyle::Body, FontId::proportional(TYPE_BODY)),
+            (egui::TextStyle::Monospace, FontId::monospace(12.0)),
+            (egui::TextStyle::Button, FontId::proportional(13.0)),
+            (egui::TextStyle::Small, FontId::proportional(TYPE_SMALL)),
+        ]
+        .into_iter()
+        .collect();
+        style.spacing.item_spacing = Vec2::new(10.0, 10.0);
+        style.spacing.button_padding = Vec2::new(18.0, 8.0);
+        style.spacing.interact_size.y = 32.0;
+        // Airier popups: the default menu padding crowds rounded corners.
+        style.spacing.menu_margin = egui::Margin::same(6);
     });
 }
 
-pub(crate) fn page_header(ui: &mut egui::Ui, eyebrow: &str, title: &str, subtitle: &str) {
-    ui.horizontal(|ui| {
-        let (rect, _) = ui.allocate_exact_size(Vec2::new(18.0, 2.0), Sense::hover());
-        ui.painter()
-            .rect_filled(rect, 1.0, ACCENT.gamma_multiply(0.85));
-        ui.label(
-            RichText::new(eyebrow.to_uppercase())
-                .size(9.5)
-                .strong()
-                .color(ACCENT),
-        );
-    });
-    ui.add_space(4.0);
-    ui.label(RichText::new(title).size(26.0).strong().color(TEXT));
-    ui.add(
-        egui::Label::new(RichText::new(subtitle).size(12.0).color(MUTED))
-            .wrap_mode(egui::TextWrapMode::Wrap),
+// Type scale. Keeping every size here stops a page from inventing a seventh
+// body size, which is the fastest way for an interface to look assembled
+// rather than designed.
+pub(crate) const TYPE_DISPLAY: f32 = 30.0;
+pub(crate) const TYPE_TITLE: f32 = 21.0;
+pub(crate) const TYPE_HEADING: f32 = 15.0;
+pub(crate) const TYPE_BODY: f32 = 13.0;
+pub(crate) const TYPE_SMALL: f32 = 11.5;
+pub(crate) const TYPE_CAPS: f32 = 10.0;
+
+pub(crate) fn page_header(ui: &mut egui::Ui, eyebrow: Option<&str>, title: &str, subtitle: &str) {
+    if let Some(eyebrow) = eyebrow {
+        ui.horizontal(|ui| {
+            let (rail, _) = ui.allocate_exact_size(Vec2::new(3.0, 13.0), Sense::hover());
+            ui.painter().rect_filled(rail, 0.0, ACCENT);
+            ui.add_space(3.0);
+            ui.label(
+                RichText::new(eyebrow.to_uppercase())
+                    .size(TYPE_CAPS)
+                    .strong()
+                    .color(ACCENT),
+            );
+        });
+        ui.add_space(10.0);
+    }
+    // A full-width 1040 px line reads as a wall; prose is laid out at a
+    // comfortable measure while the page itself stays full width.
+    ui.allocate_ui_with_layout(
+        Vec2::new(ui.available_width().min(760.0), 0.0),
+        Layout::top_down(Align::Min),
+        |ui| {
+            ui.label(RichText::new(title).size(TYPE_DISPLAY).strong().color(TEXT));
+            ui.add_space(6.0);
+            ui.add(
+                egui::Label::new(RichText::new(subtitle).size(TYPE_BODY + 0.5).color(MUTED))
+                    .wrap_mode(egui::TextWrapMode::Wrap),
+            );
+        },
     );
-    ui.add_space(12.0);
+    ui.add_space(if eyebrow.is_some() { 22.0 } else { 16.0 });
+}
+
+/// The single decision a page is asking for. Every guided page opens with one
+/// so a first-time operator never has to work out what to press.
+pub(crate) fn action_banner(
+    ui: &mut egui::Ui,
+    kicker: &str,
+    title: &str,
+    body: &str,
+    tone: Color32,
+    button: Option<&str>,
+) -> bool {
+    let mut clicked = false;
+    egui::Frame::new()
+        .fill(PANEL_ALT)
+        .stroke(Stroke::new(1.0, tone.gamma_multiply(0.5)))
+        .corner_radius(RADIUS_CARD)
+        .inner_margin(egui::Margin::symmetric(24, 22))
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.label(
+                RichText::new(kicker.to_uppercase())
+                    .size(TYPE_CAPS)
+                    .strong()
+                    .color(tone),
+            );
+            ui.add_space(6.0);
+            ui.allocate_ui_with_layout(
+                Vec2::new(ui.available_width().min(720.0), 0.0),
+                Layout::top_down(Align::Min),
+                |ui| {
+                    ui.label(RichText::new(title).size(TYPE_TITLE).strong().color(TEXT));
+                    ui.add_space(6.0);
+                    ui.add(
+                        egui::Label::new(RichText::new(body).size(TYPE_BODY).color(MUTED))
+                            .wrap_mode(egui::TextWrapMode::Wrap),
+                    );
+                },
+            );
+            if let Some(label) = button {
+                ui.add_space(16.0);
+                if ui.add(accent_button(label)).clicked() {
+                    clicked = true;
+                }
+            }
+        });
+    clicked
+}
+
+/// One card in the three-step map on the start page.
+pub(crate) fn step_tile(
+    ui: &mut egui::Ui,
+    number: &str,
+    title: &str,
+    detail: &str,
+    done: bool,
+    active: bool,
+) -> bool {
+    let response = egui::Frame::new()
+        .fill(if active { PANEL_ALT } else { PANEL })
+        .stroke(Stroke::new(1.0, if active { ACCENT } else { BORDER }))
+        .corner_radius(RADIUS_CARD)
+        .inner_margin(egui::Margin::same(16))
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.set_min_height(88.0);
+            ui.horizontal(|ui| {
+                let (badge, _) = ui.allocate_exact_size(Vec2::splat(26.0), Sense::hover());
+                ui.painter()
+                    .circle_filled(badge.center(), 12.0, if done { ACCENT } else { FIELD });
+                ui.painter().text(
+                    badge.center(),
+                    Align2::CENTER_CENTER,
+                    if done { "✓" } else { number },
+                    FontId::proportional(12.0),
+                    if done { BG } else { MUTED },
+                );
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(if done {
+                        "DONE"
+                    } else if active {
+                        "NEXT"
+                    } else {
+                        "LATER"
+                    })
+                    .size(9.0)
+                    .strong()
+                    .color(if done {
+                        OK
+                    } else if active {
+                        ACCENT
+                    } else {
+                        MUTED
+                    }),
+                );
+            });
+            ui.add_space(10.0);
+            ui.label(RichText::new(title).size(TYPE_HEADING).strong().color(TEXT));
+            ui.add(
+                egui::Label::new(RichText::new(detail).size(TYPE_SMALL).color(MUTED))
+                    .wrap_mode(egui::TextWrapMode::Wrap),
+            );
+        })
+        .response
+        .interact(Sense::click());
+    if response.hovered() {
+        ui.painter().rect_stroke(
+            response.rect,
+            RADIUS_CARD,
+            Stroke::new(1.0, ACCENT.gamma_multiply(0.7)),
+            egui::StrokeKind::Inside,
+        );
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
+    response.clicked()
+}
+
+pub(crate) fn progress_meter(ui: &mut egui::Ui, done: usize, total: usize) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 4.0), Sense::hover());
+    ui.painter().rect_filled(rect, 2.0, FIELD);
+    let filled = rect.width() * (done as f32 / total.max(1) as f32);
+    if filled > 0.0 {
+        ui.painter().rect_filled(
+            Rect::from_min_size(rect.min, Vec2::new(filled, rect.height())),
+            2.0,
+            ACCENT,
+        );
+    }
+}
+
+pub(crate) fn body_text(ui: &mut egui::Ui, text: &str) {
+    ui.allocate_ui_with_layout(
+        Vec2::new(ui.available_width().min(760.0), 0.0),
+        Layout::top_down(Align::Min),
+        |ui| {
+            ui.add(
+                egui::Label::new(RichText::new(text).size(TYPE_BODY).color(MUTED))
+                    .wrap_mode(egui::TextWrapMode::Wrap),
+            );
+        },
+    );
+}
+
+pub(crate) fn hint(ui: &mut egui::Ui, text: &str) {
+    ui.allocate_ui_with_layout(
+        Vec2::new(ui.available_width().min(760.0), 0.0),
+        Layout::top_down(Align::Min),
+        |ui| {
+            ui.add(
+                egui::Label::new(RichText::new(text).size(TYPE_SMALL).color(MUTED))
+                    .wrap_mode(egui::TextWrapMode::Wrap),
+            );
+        },
+    );
+}
+
+pub(crate) fn caps(ui: &mut egui::Ui, text: &str) {
+    ui.label(
+        RichText::new(text.to_uppercase())
+            .size(TYPE_CAPS)
+            .strong()
+            .color(MUTED),
+    );
+}
+
+pub(crate) fn panel(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
+    egui::Frame::new()
+        .fill(PANEL)
+        .stroke(Stroke::new(1.0, BORDER))
+        .corner_radius(12.0)
+        .inner_margin(egui::Margin::same(20))
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            add(ui);
+        });
 }
 
 pub(crate) fn card(ui: &mut egui::Ui, title: &str, add: impl FnOnce(&mut egui::Ui)) {
     egui::Frame::new()
         .fill(PANEL)
         .stroke(Stroke::new(1.0, BORDER))
-        .corner_radius(6.0)
-        .inner_margin(egui::Margin::same(16))
+        .corner_radius(RADIUS_CARD)
+        .inner_margin(egui::Margin::same(20))
         .show(ui, |ui| {
             // Frame::show otherwise shrinks to the widest child, which left the
             // pages with ragged card edges. Claim the column width so every
             // card lines up at both supported window sizes.
             ui.set_min_width(ui.available_width());
             ui.horizontal(|ui| {
-                let (rect, _) = ui.allocate_exact_size(Vec2::new(3.0, 13.0), Sense::hover());
-                ui.painter().rect_filled(rect, 1.0, ACCENT);
-                ui.label(RichText::new(title).size(12.0).strong().color(TEXT));
+                let (rect, _) = ui.allocate_exact_size(Vec2::new(3.0, 14.0), Sense::hover());
+                ui.painter().rect_filled(rect, 1.5, ACCENT);
+                ui.add_space(2.0);
+                ui.label(
+                    RichText::new(title.to_uppercase())
+                        .size(TYPE_SMALL)
+                        .strong()
+                        .color(TEXT),
+                );
             });
-            ui.add_space(8.0);
+            ui.add_space(10.0);
             add(ui);
         });
 }
@@ -71,9 +319,9 @@ pub(crate) fn card(ui: &mut egui::Ui, title: &str, add: impl FnOnce(&mut egui::U
 pub(crate) fn highlight_card(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
     egui::Frame::new()
         .fill(PANEL_ALT)
-        .stroke(Stroke::new(1.0, ACCENT.gamma_multiply(0.7)))
-        .corner_radius(6.0)
-        .inner_margin(egui::Margin::same(20))
+        .stroke(Stroke::new(1.0, ACCENT.gamma_multiply(0.8)))
+        .corner_radius(RADIUS_CARD)
+        .inner_margin(egui::Margin::same(22))
         .show(ui, |ui| {
             ui.set_min_width(ui.available_width());
             add(ui);
@@ -84,7 +332,18 @@ pub(crate) fn accent_button(text: &str) -> egui::Button<'static> {
     egui::Button::new(RichText::new(text).strong().color(BG))
         .fill(ACCENT)
         .stroke(Stroke::new(1.0, ACCENT))
-        .min_size(Vec2::new(0.0, 32.0))
+        .corner_radius(RADIUS_CONTROL)
+        .min_size(Vec2::new(0.0, 36.0))
+}
+
+/// Destructive filled action. Black lettering keeps 6.6:1 contrast on the red
+/// fill; the default warm white was only 2.6:1.
+pub(crate) fn danger_button(text: &str) -> egui::Button<'static> {
+    egui::Button::new(RichText::new(text).strong().color(BG))
+        .fill(DANGER)
+        .stroke(Stroke::new(1.0, DANGER))
+        .corner_radius(RADIUS_CONTROL)
+        .min_size(Vec2::new(0.0, 34.0))
 }
 
 /// Primary action that visibly loses its accent fill when disabled. Calling
@@ -101,7 +360,8 @@ pub(crate) fn action_button(ui: &mut egui::Ui, enabled: bool, text: &str) -> egu
         egui::Button::new(RichText::new(text).strong().color(color))
             .fill(fill)
             .stroke(Stroke::new(1.0, if enabled { ACCENT } else { BORDER }))
-            .min_size(Vec2::new(0.0, 34.0)),
+            .corner_radius(RADIUS_CONTROL)
+            .min_size(Vec2::new(0.0, 36.0)),
     )
 }
 
@@ -113,10 +373,10 @@ pub(crate) fn status_chip(ui: &mut egui::Ui, ok: bool, text: String) {
     let width = 24.0 + galley.size().x;
     let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 24.0), Sense::hover());
     let painter = ui.painter();
-    painter.rect_filled(rect, 4.0, PANEL_ALT);
+    painter.rect_filled(rect, RADIUS_PILL, PANEL_ALT);
     painter.rect_stroke(
         rect,
-        4.0,
+        RADIUS_PILL,
         Stroke::new(1.0, BORDER),
         egui::StrokeKind::Inside,
     );
@@ -130,28 +390,6 @@ pub(crate) fn status_chip(ui: &mut egui::Ui, ok: bool, text: String) {
         galley,
         TEXT,
     );
-}
-
-pub(crate) fn brand_mark(ui: &mut egui::Ui) {
-    let (rect, _) = ui.allocate_exact_size(Vec2::splat(28.0), Sense::hover());
-    let painter = ui.painter();
-    painter.rect_filled(rect, 5.0, ACCENT);
-    for i in 0..3 {
-        let x = rect.left() + 8.0 + i as f32 * 6.0;
-        painter.line_segment(
-            [
-                Pos2::new(x, rect.top() + 7.0),
-                Pos2::new(x, rect.bottom() - 7.0),
-            ],
-            Stroke::new(1.5, BG.gamma_multiply(0.75)),
-        );
-        let knob_y = rect.top() + 11.0 + i as f32 * 4.0;
-        painter.rect_filled(
-            Rect::from_center_size(Pos2::new(x, knob_y), Vec2::new(4.5, 3.0)),
-            1.0,
-            BG,
-        );
-    }
 }
 
 pub(crate) fn input_meter(ui: &mut egui::Ui, db: f64, label: &str) {
@@ -176,7 +414,7 @@ pub(crate) fn input_meter(ui: &mut egui::Ui, db: f64, label: &str) {
                 OK
             }
         } else {
-            Color32::from_rgb(38, 46, 55)
+            METER_OFF
         };
         painter.rect_filled(
             Rect::from_min_size(Pos2::new(x, rect.top() + 6.0), Vec2::new(3.0, 12.0)),
@@ -203,183 +441,35 @@ pub(crate) fn step_card(
     egui::Frame::new()
         .fill(PANEL)
         .stroke(Stroke::new(1.0, BORDER))
-        .corner_radius(6.0)
-        .inner_margin(egui::Margin::same(16))
+        .corner_radius(RADIUS_CARD)
+        .inner_margin(egui::Margin::same(20))
         .show(ui, |ui| {
             ui.set_min_width(ui.available_width());
             ui.horizontal(|ui| {
-                let (badge, _) = ui.allocate_exact_size(Vec2::splat(28.0), Sense::hover());
-                ui.painter()
-                    .circle_filled(badge.center(), 13.0, ACCENT.gamma_multiply(0.16));
-                ui.painter().circle_stroke(
-                    badge.center(),
-                    13.0,
-                    Stroke::new(1.0, ACCENT.gamma_multiply(0.65)),
-                );
+                let (badge, _) = ui.allocate_exact_size(Vec2::splat(32.0), Sense::hover());
+                ui.painter().circle_filled(badge.center(), 15.0, ACCENT);
                 ui.painter().text(
                     badge.center(),
                     Align2::CENTER_CENTER,
                     number.to_string(),
-                    FontId::proportional(12.0),
-                    ACCENT,
+                    FontId::proportional(13.0),
+                    BG,
                 );
+                ui.add_space(2.0);
                 ui.vertical(|ui| {
-                    ui.label(RichText::new(title).size(14.0).strong().color(TEXT));
-                    ui.label(RichText::new(subtitle).size(10.5).color(MUTED));
-                });
-            });
-            ui.add_space(10.0);
-            ui.separator();
-            ui.add_space(8.0);
-            add(ui);
-        });
-}
-
-/// The three-step console strip shown above the guided pages. It is painted in
-/// one pass so the connector line, badges and click targets line up at every
-/// supported width.
-pub(crate) fn workflow_rail(
-    ui: &mut egui::Ui,
-    current: Option<Tab>,
-    console: bool,
-    measured: bool,
-    applied: bool,
-) -> Option<Tab> {
-    let steps = [
-        (Tab::Setup, "Connect", "WING + reference mic", console),
-        (Tab::Measure, "Measure", "Pink noise + RTA", measured),
-        (Tab::Tune, "Review", "Correction + apply", applied),
-    ];
-    let width = ui.available_width();
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 64.0), Sense::hover());
-    let segment = width / steps.len() as f32;
-    let painter = ui.painter();
-    let dot_y = rect.top() + 17.0;
-    for i in 0..steps.len().saturating_sub(1) {
-        let left_center = rect.left() + segment * (i as f32 + 0.5);
-        let right_center = rect.left() + segment * (i as f32 + 1.5);
-        painter.line_segment(
-            [
-                Pos2::new(left_center + 11.0, dot_y),
-                Pos2::new(right_center - 11.0, dot_y),
-            ],
-            Stroke::new(1.0, BORDER),
-        );
-    }
-    let mut chosen = None;
-    for (i, (tab, label, detail, complete)) in steps.iter().enumerate() {
-        let node = Rect::from_min_size(
-            Pos2::new(rect.left() + segment * i as f32, rect.top()),
-            Vec2::new(segment, rect.height()),
-        );
-        let response = ui.interact(node, ui.scope_id().with(("workflow", i)), Sense::click());
-        let active = current == Some(*tab);
-        let center = Pos2::new(node.center().x, dot_y);
-        if *complete {
-            painter.circle_filled(center, 11.0, ACCENT.gamma_multiply(0.18));
-            painter.circle_stroke(center, 11.0, Stroke::new(1.0, ACCENT));
-            painter.text(
-                center,
-                Align2::CENTER_CENTER,
-                "✓",
-                FontId::proportional(12.0),
-                ACCENT,
-            );
-        } else if active {
-            painter.circle_filled(center, 11.0, PANEL_ALT);
-            painter.circle_stroke(center, 11.0, Stroke::new(1.5, ACCENT));
-            painter.text(
-                center,
-                Align2::CENTER_CENTER,
-                (i + 1).to_string(),
-                FontId::proportional(11.0),
-                ACCENT,
-            );
-        } else {
-            painter.circle_filled(center, 11.0, PANEL);
-            painter.circle_stroke(center, 11.0, Stroke::new(1.0, BORDER));
-            painter.text(
-                center,
-                Align2::CENTER_CENTER,
-                (i + 1).to_string(),
-                FontId::proportional(11.0),
-                MUTED,
-            );
-        }
-        painter.text(
-            Pos2::new(node.center().x, rect.top() + 39.0),
-            Align2::CENTER_CENTER,
-            label,
-            FontId::proportional(12.5),
-            if active || *complete { TEXT } else { MUTED },
-        );
-        painter.text(
-            Pos2::new(node.center().x, rect.top() + 53.0),
-            Align2::CENTER_CENTER,
-            detail,
-            FontId::proportional(9.5),
-            MUTED,
-        );
-        if response.hovered() {
-            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-        }
-        if response.clicked() {
-            chosen = Some(*tab);
-        }
-    }
-    chosen
-}
-
-/// A console-style status tile. Returns true when its action was chosen.
-pub(crate) fn status_tile(
-    ui: &mut egui::Ui,
-    label: &str,
-    value: &str,
-    detail: &str,
-    tone: Color32,
-    action: &str,
-) -> bool {
-    let response = egui::Frame::new()
-        .fill(PANEL)
-        .stroke(Stroke::new(1.0, BORDER))
-        .corner_radius(6.0)
-        .inner_margin(egui::Margin::symmetric(12, 11))
-        .show(ui, |ui| {
-            ui.set_min_width(ui.available_width());
-            ui.horizontal(|ui| {
-                let (dot, _) = ui.allocate_exact_size(Vec2::splat(8.0), Sense::hover());
-                ui.painter().circle_filled(dot.center(), 3.5, tone);
-                ui.label(
-                    RichText::new(label.to_uppercase())
-                        .size(9.0)
-                        .strong()
-                        .color(MUTED),
-                );
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.label(
-                        RichText::new(format!("{action} →"))
-                            .size(8.5)
-                            .strong()
-                            .color(ACCENT),
+                    ui.label(RichText::new(title).size(TYPE_HEADING).strong().color(TEXT));
+                    ui.add_space(2.0);
+                    ui.add(
+                        egui::Label::new(RichText::new(subtitle).size(TYPE_SMALL).color(MUTED))
+                            .wrap_mode(egui::TextWrapMode::Wrap),
                     );
                 });
             });
-            ui.add_space(2.0);
-            ui.label(RichText::new(value).size(14.0).strong().color(TEXT));
-            ui.label(RichText::new(detail).size(9.5).color(MUTED));
-        })
-        .response
-        .interact(Sense::click());
-    if response.hovered() {
-        ui.painter().rect_stroke(
-            response.rect,
-            6.0,
-            Stroke::new(1.0, ACCENT.gamma_multiply(0.65)),
-            egui::StrokeKind::Inside,
-        );
-        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-    }
-    response.clicked()
+            ui.add_space(14.0);
+            ui.separator();
+            ui.add_space(10.0);
+            add(ui);
+        });
 }
 
 pub(crate) fn empty_graph(ui: &mut egui::Ui, title: &str, detail: &str) {
@@ -388,10 +478,10 @@ pub(crate) fn empty_graph(ui: &mut egui::Ui, title: &str, detail: &str) {
         egui::Sense::hover(),
     );
     let painter = ui.painter_at(rect);
-    painter.rect_filled(rect, 5.0, Color32::from_rgb(9, 12, 16));
+    painter.rect_filled(rect, RADIUS_CARD, BG);
     painter.rect_stroke(
         rect,
-        5.0,
+        RADIUS_CARD,
         Stroke::new(1.0, BORDER),
         egui::StrokeKind::Inside,
     );
@@ -411,12 +501,104 @@ pub(crate) fn empty_graph(ui: &mut egui::Ui, title: &str, detail: &str) {
     );
 }
 
+/// One numbered instruction inside a setup step. The badge becomes a check
+/// once the instruction is satisfied, so the page reads as a checklist: what is
+/// still missing is visible at a glance instead of buried in a form.
+pub(crate) fn substep(
+    ui: &mut egui::Ui,
+    number: usize,
+    title: &str,
+    done: bool,
+    add: impl FnOnce(&mut egui::Ui),
+) {
+    ui.horizontal(|ui| {
+        let (badge, _) = ui.allocate_exact_size(Vec2::splat(24.0), Sense::hover());
+        if done {
+            ui.painter().circle_filled(badge.center(), 11.0, ACCENT);
+            ui.painter().text(
+                badge.center(),
+                Align2::CENTER_CENTER,
+                "✓",
+                FontId::proportional(12.0),
+                BG,
+            );
+        } else {
+            ui.painter().circle_filled(badge.center(), 11.0, FIELD);
+            ui.painter().text(
+                badge.center(),
+                Align2::CENTER_CENTER,
+                number.to_string(),
+                FontId::proportional(11.0),
+                MUTED,
+            );
+        }
+        ui.add_space(2.0);
+        ui.label(
+            RichText::new(title)
+                .size(TYPE_HEADING - 1.0)
+                .strong()
+                .color(if done { MUTED } else { TEXT }),
+        );
+        if done {
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.label(RichText::new("DONE").size(TYPE_CAPS).strong().color(OK));
+            });
+        }
+    });
+    ui.add_space(2.0);
+    ui.horizontal(|ui| {
+        ui.add_space(32.0);
+        ui.vertical(|ui| {
+            ui.set_width(ui.available_width());
+            add(ui);
+        });
+    });
+    ui.add_space(8.0);
+}
+
+/// A two-line choice card, used when the first decision on a page is worth
+/// reading in full rather than compressing into a radio row.
+pub(crate) fn option_card(
+    ui: &mut egui::Ui,
+    width: f32,
+    title: &str,
+    detail: &str,
+    selected: bool,
+) -> bool {
+    let inner = egui::Frame::new()
+        .fill(if selected { FIELD } else { PANEL })
+        .stroke(Stroke::new(1.0, if selected { ACCENT } else { BORDER }))
+        .corner_radius(RADIUS_CONTROL)
+        .inner_margin(egui::Margin::symmetric(12, 10))
+        .show(ui, |ui| {
+            ui.set_width(width - 24.0);
+            ui.vertical(|ui| {
+                ui.label(
+                    RichText::new(title)
+                        .size(TYPE_BODY)
+                        .strong()
+                        .color(if selected { ACCENT } else { TEXT }),
+                );
+                ui.add_space(2.0);
+                ui.add(
+                    egui::Label::new(RichText::new(detail).size(TYPE_SMALL).color(MUTED))
+                        .wrap_mode(egui::TextWrapMode::Wrap),
+                );
+            });
+        });
+    inner
+        .response
+        .interact(Sense::click())
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .clicked()
+}
+
 pub(crate) fn stat(ui: &mut egui::Ui, label: &str, value: String) {
     egui::Frame::new()
         .fill(PANEL_ALT)
         .stroke(Stroke::new(1.0, BORDER))
-        .corner_radius(5.0)
-        .inner_margin(egui::Margin::symmetric(10, 6))
+        .corner_radius(RADIUS_CONTROL)
+        .inner_margin(egui::Margin::symmetric(12, 7))
         .show(ui, |ui| {
             ui.label(
                 RichText::new(label.to_uppercase())
@@ -445,6 +627,29 @@ pub(crate) fn quality_table(ui: &mut egui::Ui, quality: &QualityReport) {
                 ("Duration", format!("{:.1} s", quality.duration_s)),
                 ("Blocks", quality.blocks.to_string()),
                 ("Stalled blocks", quality.stalled_blocks.to_string()),
+                (
+                    "Noise floor",
+                    quality
+                        .noise_floor_dbfs
+                        .map(|level| format!("{level:.1} dBFS"))
+                        .unwrap_or_else(|| "not measured".into()),
+                ),
+                (
+                    "SNR (worst band)",
+                    match (quality.snr_worst_db, quality.snr_worst_frequency_hz) {
+                        (Some(db), Some(frequency)) => {
+                            format!("{db:.1} dB at {}", crate::plot::fmt_hz(frequency))
+                        }
+                        _ => "not measured".into(),
+                    },
+                ),
+                (
+                    "SNR (median)",
+                    quality
+                        .snr_median_db
+                        .map(|db| format!("{db:.1} dB"))
+                        .unwrap_or_else(|| "not measured".into()),
+                ),
             ] {
                 ui.label(RichText::new(key).size(10.0).color(MUTED));
                 ui.label(RichText::new(value).size(10.5).color(TEXT));
@@ -482,10 +687,10 @@ pub(crate) fn geq_strip(ui: &mut egui::Ui, current: &GeqState, proposed: &GeqSta
         egui::Sense::hover(),
     );
     let painter = ui.painter_at(rect);
-    painter.rect_filled(rect, 4.0, Color32::from_rgb(9, 12, 16));
+    painter.rect_filled(rect, RADIUS_CARD, BG);
     painter.rect_stroke(
         rect,
-        4.0,
+        RADIUS_CARD,
         Stroke::new(1.0, BORDER),
         egui::StrokeKind::Inside,
     );
@@ -495,7 +700,7 @@ pub(crate) fn geq_strip(ui: &mut egui::Ui, current: &GeqState, proposed: &GeqSta
             egui::Pos2::new(rect.left() + 8.0, mid),
             egui::Pos2::new(rect.right() - 8.0, mid),
         ],
-        Stroke::new(1.0, Color32::from_rgb(60, 69, 82)),
+        Stroke::new(1.0, GRID_LINE),
     );
     let active = current.kind.band_indices();
     let width = (rect.width() - 16.0) / active.len().max(1) as f32;
@@ -511,7 +716,7 @@ pub(crate) fn geq_strip(ui: &mut egui::Ui, current: &GeqState, proposed: &GeqSta
                 egui::Pos2::new(x - 0.5, (mid - cur).max(mid)),
             ),
             0.0,
-            Color32::from_rgb(100, 110, 125),
+            GEQ_CURRENT,
         );
         painter.rect_filled(
             egui::Rect::from_min_max(
@@ -522,7 +727,7 @@ pub(crate) fn geq_strip(ui: &mut egui::Ui, current: &GeqState, proposed: &GeqSta
             if (proposed.gains_db[i] - current.gains_db[i]).abs() > 0.125 {
                 ACCENT
             } else {
-                Color32::from_rgb(60, 70, 82)
+                GEQ_IDLE
             },
         );
         if pos % 5 == 0 {

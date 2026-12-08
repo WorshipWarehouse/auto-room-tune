@@ -54,7 +54,7 @@ pub enum StorageError {
 /// Bump this when an on-disk record changes shape. Older files are accepted
 /// because every new field has a serde default; newer files are refused rather
 /// than silently misread.
-pub const SCHEMA_VERSION: u32 = 1;
+pub const SCHEMA_VERSION: u32 = 2;
 
 fn current_schema_version() -> u32 {
     SCHEMA_VERSION

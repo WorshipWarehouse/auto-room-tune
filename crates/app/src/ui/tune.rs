@@ -7,20 +7,12 @@ impl AutoEqApp {
     pub(crate) fn ui_tune(&mut self, ui: &mut egui::Ui) {
         page_header(
             ui,
-            "Step 3 · review the result",
-            "Review & apply",
-            "See what the app measured and what it will change. Nothing goes to the console until you confirm it.",
+            Some("Step 3 of 3"),
+            "Fix the sound",
+            "Here is exactly what the app wants to change. Nothing is written until you say \
+             yes, and you can undo it afterwards.",
         );
 
-        if let Some(tab) = workflow_rail(
-            ui,
-            Some(Tab::Tune),
-            self.identity.is_some(),
-            self.measurement_usable,
-            self.last_receipt.is_some(),
-        ) {
-            self.tab = tab;
-        }
         ui.add_space(12.0);
 
         let Some(measurement) = self.measurement.clone() else {
@@ -33,35 +25,29 @@ impl AutoEqApp {
                 );
                 ui.add_space(2.0);
                 ui.label(
-                    RichText::new("Let the app tune the tonal balance first")
-                        .size(21.0)
+                    RichText::new("Nothing to fix yet")
+                        .size(TYPE_TITLE)
                         .strong()
                         .color(TEXT),
                 );
-                ui.label(
-                    RichText::new(
-                        "The automatic tune listens wirelessly through the WING, builds the \
-                         correction, applies it with a snapshot, and verifies the result. After \
-                         that, this page shows exactly what changed.",
-                    )
-                    .size(11.0)
-                    .color(MUTED),
+                ui.add_space(4.0);
+                body_text(
+                    ui,
+                    "Tune the room first. The app needs one measurement before it can work out \
+                     a correction, and this page then shows exactly what changed.",
                 );
-                ui.add_space(10.0);
+                ui.add_space(12.0);
                 ui.horizontal(|ui| {
                     if self.can_auto_tune() {
-                        if ui.add(accent_button("Start automatic tune")).clicked() {
+                        if ui.add(accent_button("Start tuning")).clicked() {
                             self.confirm = Some(Confirm::AutoTune);
                         }
                     } else if ui.add(accent_button("Finish setup")).clicked() {
-                        self.setup_step = 2;
+                        self.setup_step = self.next_setup_step();
                         self.tab = Tab::Setup;
                     }
-                    if ui.add(secondary_button("Go to measure")).clicked() {
-                        self.tab = Tab::Measure;
-                    }
-                    if ui.add(secondary_button("Open setup")).clicked() {
-                        self.tab = Tab::Setup;
+                    if ui.add(secondary_button("Back to the start")).clicked() {
+                        self.tab = Tab::Start;
                     }
                 });
                 if !self.wants_rta() {
@@ -208,6 +194,17 @@ impl AutoEqApp {
                 .size(11.0)
                 .color(MUTED),
             );
+            if measurement.quality.position_count > 1 {
+                ui.separator();
+                ui.label(
+                    RichText::new(format!(
+                        "{} positions · RMS spatial spread {:.2} dB",
+                        measurement.quality.position_count, measurement.quality.spatial_spread_db
+                    ))
+                    .size(11.0)
+                    .color(ACCENT),
+                );
+            }
         });
         ui.horizontal(|ui| {
             ui.label(

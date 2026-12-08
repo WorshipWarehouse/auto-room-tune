@@ -29,6 +29,7 @@ rm -rf "$APP_BUNDLE" "$ZIP"
 mkdir -p "$MACOS_DIR" "$RESOURCES"
 install -m 755 "$ROOT/target/release/wing-autoeq" "$MACOS_DIR/wing-autoeq"
 install -m 644 "$ROOT/LICENSE" "$RESOURCES/LICENSE"
+install -m 644 "$ROOT/macos/AppIcon.icns" "$RESOURCES/AppIcon.icns"
 sed "s/__VERSION__/$VERSION/g" "$ROOT/macos/Info.plist" > "$CONTENTS/Info.plist"
 plutil -lint "$CONTENTS/Info.plist" >/dev/null
 

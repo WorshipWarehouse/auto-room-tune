@@ -9,12 +9,16 @@ use target_curves::TargetPoint;
 pub const X_MIN: f64 = 20.0;
 pub const X_MAX: f64 = 20_000.0;
 
-const BG: Color32 = Color32::from_rgb(9, 12, 16);
-const GRID: Color32 = Color32::from_rgb(30, 38, 47);
-const GRID_ZERO: Color32 = Color32::from_rgb(62, 74, 86);
-const TEXT: Color32 = Color32::from_rgb(150, 162, 174);
-const TITLE: Color32 = Color32::from_rgb(226, 234, 241);
-const TARGET: Color32 = Color32::from_rgb(87, 166, 255);
+// Reuse the app palette so a plot can never drift from the chrome around it.
+const BG: Color32 = crate::BG;
+const BORDER: Color32 = crate::BORDER;
+const GRID: Color32 = Color32::from_rgb(38, 41, 46);
+const GRID_ZERO: Color32 = Color32::from_rgb(76, 72, 62);
+const TEXT: Color32 = crate::MUTED;
+const TITLE: Color32 = crate::TEXT;
+const TARGET: Color32 = crate::TARGET_COLOR;
+const AXIS: Color32 = Color32::from_rgb(108, 101, 85);
+const CURSOR: Color32 = Color32::from_rgb(150, 132, 90);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum SeriesStyle {
@@ -85,11 +89,11 @@ pub fn response_plot(
     let width = ui.available_width().max(240.0);
     let (rect, response) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
     let painter = ui.painter_at(rect);
-    painter.rect_filled(rect, 5.0, BG);
+    painter.rect_filled(rect, crate::RADIUS_CARD, BG);
     painter.rect_stroke(
         rect,
-        5.0,
-        Stroke::new(1.0, Color32::from_rgb(40, 47, 58)),
+        crate::RADIUS_CARD,
+        Stroke::new(1.0, BORDER),
         egui::StrokeKind::Inside,
     );
 
@@ -159,7 +163,7 @@ pub fn response_plot(
     while db <= y_max + 1e-9 {
         let y = y_of(db);
         let stroke = if db.abs() < 1e-9 {
-            Stroke::new(1.0, Color32::from_rgb(85, 96, 112))
+            Stroke::new(1.0, AXIS)
         } else {
             Stroke::new(1.0, GRID)
         };
@@ -300,7 +304,7 @@ pub fn response_plot(
             let x = x_of(f);
             painter.line_segment(
                 [Pos2::new(x, area.top()), Pos2::new(x, area.bottom())],
-                Stroke::new(1.0, Color32::from_rgb(110, 125, 145)),
+                Stroke::new(1.0, CURSOR),
             );
             let db = y_min + ((area.bottom() - pos.y) / area.height()) as f64 * (y_max - y_min);
             for s in series {
@@ -316,7 +320,7 @@ pub fn response_plot(
                 Align2::LEFT_TOP,
                 format!("{}  {db:.1} dB", fmt_hz(f)),
                 FontId::monospace(10.5),
-                Color32::from_rgb(225, 230, 238),
+                TITLE,
             );
             f
         });
@@ -337,11 +341,11 @@ pub fn target_editor(
     let (rect, response) =
         ui.allocate_exact_size(Vec2::new(width, height), Sense::click_and_drag());
     let painter = ui.painter_at(rect);
-    painter.rect_filled(rect, 5.0, BG);
+    painter.rect_filled(rect, crate::RADIUS_CARD, BG);
     painter.rect_stroke(
         rect,
-        5.0,
-        Stroke::new(1.0, Color32::from_rgb(40, 47, 58)),
+        crate::RADIUS_CARD,
+        Stroke::new(1.0, BORDER),
         egui::StrokeKind::Inside,
     );
 
@@ -479,7 +483,7 @@ pub fn target_editor(
         painter.circle_stroke(
             center,
             if selected { 7.0 } else { 5.0 },
-            Stroke::new(1.5, Color32::from_rgb(16, 20, 26)),
+            Stroke::new(1.5, BG),
         );
     }
     if let Some(index) = *drag {
@@ -489,7 +493,7 @@ pub fn target_editor(
                 Align2::LEFT_TOP,
                 format!("{}  {:+.1} dB", fmt_hz(point.frequency_hz), point.gain_db),
                 FontId::monospace(10.5),
-                Color32::from_rgb(225, 230, 238),
+                TITLE,
             );
         }
     }

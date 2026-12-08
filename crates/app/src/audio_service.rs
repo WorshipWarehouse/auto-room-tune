@@ -73,6 +73,15 @@ pub struct AudioService {
 }
 
 impl AudioService {
+    /// A handle with no audio worker, for app-level tests that feed frames
+    /// directly into the UI state machine.
+    #[cfg(test)]
+    pub(crate) fn disconnected() -> Self {
+        let (tx, _commands) = channel();
+        let (_events, rx) = channel();
+        Self { tx, rx }
+    }
+
     pub fn spawn() -> Self {
         let (tx, commands) = channel();
         let (events, rx) = channel();

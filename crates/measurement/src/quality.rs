@@ -29,6 +29,22 @@ pub enum QualityIssue {
     /// More than 20 % of analysis blocks repeated, i.e. the capture stalled.
     CaptureStalled,
     NonFlatCalibration,
+    /// A multi-position set varies a lot between seats. This is a warning, not
+    /// a refusal: a wide room may legitimately have a large spread, but the
+    /// operator should see it before applying a single correction.
+    LargeSpatialSpread {
+        spread_db: f64,
+        maximum: f64,
+    },
+    /// The worst per-band signal-to-noise ratio is low. Between `minimum_db`
+    /// and `warn_db` this is a warning; below `minimum_db` it blocks a
+    /// correction because the room noise is too close to the test signal.
+    SignalToNoise {
+        worst_db: f64,
+        worst_frequency_hz: f64,
+        warn_db: f64,
+        minimum_db: f64,
+    },
 }
 
 impl QualityIssue {
@@ -64,6 +80,31 @@ impl QualityIssue {
             QualityIssue::NonFlatCalibration => {
                 "A microphone calibration is loaded; verify it belongs to this microphone.".into()
             }
+            QualityIssue::LargeSpatialSpread {
+                spread_db,
+                maximum,
+            } => format!(
+                "Seat-to-seat spread is high ({spread_db:.1} dB RMS, warning above {maximum:.1} dB). Review the positions before applying one correction to the whole zone."
+            ),
+            QualityIssue::SignalToNoise {
+                worst_db,
+                worst_frequency_hz,
+                warn_db,
+                minimum_db,
+            } => {
+                let mut message = format!(
+                    "Signal-to-noise is low (worst band {worst_db:.1} dB at {}; warning below \
+                     {warn_db:.0} dB).",
+                    format_frequency(*worst_frequency_hz)
+                );
+                if *worst_db < *minimum_db {
+                    message.push_str(&format!(
+                        " The room noise is too close to the test signal to support a correction \
+                         (blocked below {minimum_db:.0} dB)."
+                    ));
+                }
+                message
+            }
         }
     }
 
@@ -71,7 +112,23 @@ impl QualityIssue {
     /// blocks by default but can be overridden explicitly; a loaded
     /// calibration is informational only.
     pub fn blocking(&self) -> bool {
-        !matches!(self, QualityIssue::NonFlatCalibration)
+        match self {
+            QualityIssue::NonFlatCalibration | QualityIssue::LargeSpatialSpread { .. } => false,
+            QualityIssue::SignalToNoise {
+                worst_db,
+                minimum_db,
+                ..
+            } => *worst_db < *minimum_db,
+            _ => true,
+        }
+    }
+}
+
+fn format_frequency(frequency_hz: f64) -> String {
+    if frequency_hz >= 1_000.0 {
+        format!("{:.2} kHz", frequency_hz / 1_000.0)
+    } else {
+        format!("{frequency_hz:.0} Hz")
     }
 }
 
@@ -90,6 +147,26 @@ pub struct QualityReport {
     pub stalled_blocks: usize,
     pub issues: Vec<QualityIssue>,
     pub calibration: Option<String>,
+    /// Number of microphone positions combined into this result. `1` for a
+    /// normal capture; `0` in older records that predate spatial averaging.
+    #[serde(default)]
+    pub position_count: u32,
+    /// RMS per-band standard deviation across positions, in dB. Zero for a
+    /// single-position capture. This is a spread indicator, not a confidence
+    /// score and not a substitute for independent acoustic validation.
+    #[serde(default)]
+    pub spatial_spread_db: f64,
+    /// Broadband signal-off level of the matching noise-floor snapshot, if one
+    /// was captured. `None` means “not measured”, never a guessed value.
+    #[serde(default)]
+    pub noise_floor_dbfs: Option<f64>,
+    /// Worst and median per-band SNR from the noise-floor comparison.
+    #[serde(default)]
+    pub snr_worst_db: Option<f64>,
+    #[serde(default)]
+    pub snr_median_db: Option<f64>,
+    #[serde(default)]
+    pub snr_worst_frequency_hz: Option<f64>,
 }
 
 impl QualityReport {

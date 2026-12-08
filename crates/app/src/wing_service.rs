@@ -16,8 +16,8 @@ use geq::GeqState;
 use storage::PairSide;
 use wing_controller::{
     ConsoleIdentity, Destination, DiscoveredConsole, GeqSlot, GeqWriteReceipt, InsertInfo,
-    InsertPoint, LibwingTransport, OscillatorState, RtaConfig, RtaFrame, StripInfo, WingController,
-    WingError,
+    InsertPoint, IsolationSnapshot, LibwingTransport, OscillatorState, RtaConfig, RtaFrame,
+    StripInfo, WingController, WingError,
 };
 
 #[derive(Clone, Debug)]
@@ -515,9 +515,6 @@ pub enum WingCommand {
         destination: Destination,
         point: InsertPoint,
     },
-    /// Pan every oscillator-fed channel hard to one side while tuning that
-    /// side. `None` restores the pans captured when solo began.
-    SoloSide(Option<PairSide>),
     SetMainBalance(f64),
     ConfigureOscillator(OscillatorConfig),
     StartOscillator(u8),
@@ -531,6 +528,16 @@ pub enum WingCommand {
         rta_channel: Option<u8>,
         input_channel: u8,
     },
+    /// Point the console RTA at the measurement input without starting the
+    /// oscillator, so a signal-off noise floor can be captured through the same
+    /// path as the measurement.
+    PrepareNoiseFloor {
+        rta_channel: Option<u8>,
+        input_channel: u8,
+    },
+    /// Put back the channel mutes captured when a measurement isolated the
+    /// speaker under test.
+    RestoreIsolation,
     ApplyGeq {
         slot: u8,
         expected: GeqState,
@@ -600,9 +607,9 @@ pub enum WingEvent {
     },
     AutoPrepared {
         run_id: u64,
-        /// Previous RTA, previous preamp gain, and the oscillator state that
-        /// must be put back when the run ends.
-        result: Result<(RtaConfig, f64, OscillatorState), String>,
+        /// Previous RTA, verified measurement RTA, previous preamp gain, and
+        /// the oscillator state that must be put back when the run ends.
+        result: Result<(RtaConfig, RtaConfig, f64, OscillatorState), String>,
     },
     /// Sent after the center sweep repoints the console RTA and before the
     /// test noise starts. The app keeps this so a lost connection can restore
@@ -623,7 +630,7 @@ pub enum WingEvent {
         side: PairSide,
         result: Result<GeqState, String>,
     },
-    SoloSide(Result<Option<PairSide>, String>),
+    IsolationRestored(Result<(), String>),
     MainBalance(Result<f64, String>),
     MeasurementPrepared {
         slot: u8,
@@ -631,7 +638,14 @@ pub enum WingEvent {
         oscillator: OscillatorState,
         routed_channels: Vec<u8>,
         rta_previous: Option<RtaConfig>,
-        input_gain: Option<f64>,
+        /// The RTA configuration the worker wrote and verified for this
+        /// measurement, not the previous one. The app records it in the spatial
+        /// context so a position from a different measurement path is refused.
+        rta_measurement: Option<RtaConfig>,
+        input_gain: f64,
+    },
+    NoiseFloorPrepared {
+        result: Result<NoiseFloorPrepared, String>,
     },
     GeqApplied {
         kind: GeqWriteKind,
@@ -640,6 +654,10 @@ pub enum WingEvent {
     ShutdownComplete,
     Error(String),
 }
+
+/// Previous RTA, verified measurement RTA, and the preamp gain read while
+/// preparing a signal-off noise-floor capture.
+pub(crate) type NoiseFloorPrepared = (Option<RtaConfig>, Option<RtaConfig>, f64);
 
 pub struct WingService {
     pub tx: Sender<WingCommand>,
@@ -673,6 +691,37 @@ impl WingService {
 
     pub fn reset_blocking(&self) {
         self.cancel.store(false, Ordering::Relaxed);
+    }
+}
+
+#[cfg(test)]
+impl WingService {
+    /// A handle with no console worker. Commands are queued to a closed channel
+    /// and discarded so app-level tests can drive the UI state machines without
+    /// a connected WING.
+    pub(crate) fn disconnected() -> Self {
+        let (tx, _commands) = channel();
+        let (_events, rx) = channel();
+        Self {
+            tx,
+            rx,
+            cancel: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    /// A handle that records every command sent to the (absent) console worker,
+    /// so tests can assert what would have reached the console.
+    pub(crate) fn recording() -> (Self, std::sync::mpsc::Receiver<WingCommand>) {
+        let (tx, commands) = channel();
+        let (_events, rx) = channel();
+        (
+            Self {
+                tx,
+                rx,
+                cancel: Arc::new(AtomicBool::new(false)),
+            },
+            commands,
+        )
     }
 }
 
@@ -1012,109 +1061,14 @@ fn ensure_other_oscillator_muted(
     Ok(())
 }
 
-fn ensure_all_oscillators_muted(
-    controller: &mut WingController<LibwingTransport>,
-) -> Result<(), String> {
-    for index in [1u8, 2] {
-        let state = controller.read_oscillator(index).map_err(err)?;
-        if !state.muted {
-            return Err(format!(
-                "OSC{index} is live ({} at {:+.1} dB). Mute both oscillators before soloing a \
-                 speaker so the app cannot pan an audible test signal.",
-                state.mode, state.level_db
-            ));
-        }
-    }
-    Ok(())
-}
-
-fn restore_pans(
-    controller: &mut WingController<LibwingTransport>,
-    pans: &[(u8, f64)],
-) -> Result<(), String> {
-    let mut first_error = None;
-    for (channel, pan) in pans {
-        if let Err(e) = controller.set_channel_pan(*channel, *pan) {
-            first_error.get_or_insert_with(|| err(e));
-        }
-    }
-    match first_error {
-        Some(e) => Err(e),
-        None => Ok(()),
-    }
-}
-
-fn restore_solo_pans(
-    controller: &mut WingController<LibwingTransport>,
-    solo_pans: &mut Option<Vec<(u8, f64)>>,
-) -> Option<String> {
-    match solo_pans.take() {
-        Some(pans) => restore_pans(controller, &pans)
-            .err()
-            .map(|e| format!("could not restore the soloed channel pans: {e}")),
-        None => None,
-    }
-}
-
-fn set_solo_side(
-    controller: &mut WingController<LibwingTransport>,
-    solo_pans: &mut Option<Vec<(u8, f64)>>,
-    side: Option<PairSide>,
-) -> Result<Option<PairSide>, String> {
-    // Always unwind the previous solo first. A failed restore is surfaced to
-    // the UI instead of layering a new pan on top of a partially restored one.
-    if let Some(previous) = solo_pans.take() {
-        restore_pans(controller, &previous)
-            .map_err(|e| format!("could not restore the previous speaker solo: {e}"))?;
-    }
-    let Some(side) = side else {
-        return Ok(None);
-    };
-    if !controller.writes_enabled() {
-        return Err("writes were not enabled for the speaker solo".into());
-    }
-    ensure_all_oscillators_muted(controller)?;
-    let channels = controller.oscillator_routed_channels().map_err(err)?;
-    if channels.is_empty() {
-        return Err(
-            "the WING oscillator is not routed to any channel; check oscillator routing first"
-                .into(),
-        );
-    }
-    let original = channels
-        .iter()
-        .map(|channel| {
-            controller
-                .read_channel_pan(*channel)
-                .map(|pan| (*channel, pan))
-                .map_err(err)
-        })
-        .collect::<Result<Vec<_>, String>>()?;
-    let pan = match side {
-        PairSide::Left => -100.0,
-        PairSide::Right => 100.0,
-    };
-    for channel in &channels {
-        if let Err(e) = controller.set_channel_pan(*channel, pan) {
-            let _ = restore_pans(controller, &original);
-            return Err(format!(
-                "could not solo {}: {e}; the original pans were restored",
-                side.label()
-            ));
-        }
-    }
-    *solo_pans = Some(original);
-    Ok(Some(side))
-}
-
 fn run(commands: Receiver<WingCommand>, events: Sender<WingEvent>, cancel: Arc<AtomicBool>) {
     let mut controller = WingController::new(LibwingTransport::new());
     let mut rta_error_reported = false;
     let mut prepared_rta_previous: Option<RtaConfig> = None;
-    // Original channel pans captured when a speaker side was soloed. The UI
-    // owns the toggle, but the worker owns the snapshot so a disconnect or
-    // quit can always put the console pans back.
-    let mut solo_pans: Option<Vec<(u8, f64)>> = None;
+    // Mute states captured when a measurement isolated the speaker under test.
+    // The worker owns the snapshot so a disconnect, a cancelled run or a quit
+    // always puts the console mutes back, even if the UI misses an event.
+    let mut isolation: Option<IsolationSnapshot> = None;
 
     loop {
         let command = commands.recv_timeout(Duration::from_millis(500));
@@ -1130,10 +1084,13 @@ fn run(commands: Receiver<WingCommand>, events: Sender<WingEvent>, cancel: Arc<A
                 let _ = controller.stop_oscillator(1);
                 let _ = controller.stop_oscillator(2);
                 controller.set_writes_enabled(true);
-                if let Some(error) = restore_solo_pans(&mut controller, &mut solo_pans) {
-                    // There is no UI left to warn after ShutdownComplete, but
-                    // never discard the failure silently in a support log.
-                    eprintln!("shutdown cleanup warning: {error}");
+                if let Some(snapshot) = isolation.take() {
+                    if let Err(e) = controller.restore_strip_mutes(&snapshot) {
+                        // There is no UI left to warn after ShutdownComplete,
+                        // but never discard the failure silently in a support
+                        // log.
+                        eprintln!("shutdown cleanup warning: could not restore channel mutes: {e}");
+                    }
                 }
                 if let Some(config) = prepared_rta_previous.take() {
                     // A close while PrepareAuto was still in flight has no
@@ -1157,8 +1114,8 @@ fn run(commands: Receiver<WingCommand>, events: Sender<WingEvent>, cancel: Arc<A
             },
             WingCommand::Connect(host) => {
                 // A previous session may have ended without a clean disconnect.
-                // Never carry its pan snapshot into a different console.
-                solo_pans = None;
+                // Never carry its mute snapshot into a different console.
+                isolation = None;
                 match controller.connect(&host) {
                     Ok(identity) => {
                         let _ = events.send(WingEvent::Connected(identity));
@@ -1194,8 +1151,11 @@ fn run(commands: Receiver<WingCommand>, events: Sender<WingEvent>, cancel: Arc<A
                         restore_error.get_or_insert(message);
                     }
                 }
-                if let Some(message) = restore_solo_pans(&mut controller, &mut solo_pans) {
-                    restore_error.get_or_insert(message);
+                if let Some(snapshot) = isolation.take() {
+                    if let Err(e) = controller.restore_strip_mutes(&snapshot) {
+                        restore_error
+                            .get_or_insert_with(|| format!("could not restore channel mutes: {e}"));
+                    }
                 }
                 controller.set_writes_enabled(false);
                 if let Some(message) = restore_error {
@@ -1211,7 +1171,7 @@ fn run(commands: Receiver<WingCommand>, events: Sender<WingEvent>, cancel: Arc<A
                     // The connection is gone; there is nothing left to restore
                     // on this session. Forget the snapshot rather than trying
                     // it against a future console.
-                    solo_pans = None;
+                    isolation = None;
                     controller.set_writes_enabled(false);
                     controller.disconnect();
                     let _ = events.send(WingEvent::Disconnected);
@@ -1331,6 +1291,11 @@ fn run(commands: Receiver<WingCommand>, events: Sender<WingEvent>, cancel: Arc<A
                         prepared_rta_previous = None;
                     }
                 }
+                if let Some(snapshot) = isolation.take() {
+                    if let Err(e) = controller.restore_strip_mutes(&snapshot) {
+                        errors.push(format!("could not restore channel mutes: {e}"));
+                    }
+                }
                 controller.set_writes_enabled(false);
                 let _ = events.send(WingEvent::AutoStateRestored { token, errors });
             }
@@ -1348,6 +1313,7 @@ fn run(commands: Receiver<WingCommand>, events: Sender<WingEvent>, cancel: Arc<A
                             .configure_rta_measurement(rta_channel)
                             .map_err(err)?,
                     );
+                    let measurement = controller.read_rta_config().map_err(err)?;
                     let gain = controller.read_input_gain(rta_channel).map_err(err)?;
                     // Capture the selected oscillator before changing its mode,
                     // frequency or level. Stop only restores the level today;
@@ -1363,7 +1329,7 @@ fn run(commands: Receiver<WingCommand>, events: Sender<WingEvent>, cancel: Arc<A
                         )
                         .map_err(err)?;
                     controller.start_oscillator(oscillator.index).map_err(err)?;
-                    Ok((previous.clone().unwrap(), gain, prior))
+                    Ok((previous.clone().unwrap(), measurement, gain, prior))
                 })();
                 if result.is_err() {
                     let _ = controller.stop_oscillator(oscillator.index);
@@ -1380,7 +1346,7 @@ fn run(commands: Receiver<WingCommand>, events: Sender<WingEvent>, cancel: Arc<A
                         let _ = controller.restore_rta_config(&config);
                     }
                 }
-                if let Ok((previous, _, _)) = &result {
+                if let Ok((previous, _, _, _)) = &result {
                     prepared_rta_previous = Some(previous.clone());
                 }
                 let _ = events.send(WingEvent::AutoPrepared { run_id, result });
@@ -1395,19 +1361,6 @@ fn run(commands: Receiver<WingCommand>, events: Sender<WingEvent>, cancel: Arc<A
                 expected_input_gain,
                 rta_channel,
             } => {
-                // The center check must own the pans outright. If a tuning
-                // solo is still latched, put the console back first so the
-                // left/right sweep is not measured through a stale hard pan.
-                let restore = match solo_pans.take() {
-                    Some(pans) => restore_pans(&mut controller, &pans),
-                    None => Ok(()),
-                };
-                if let Err(e) = restore {
-                    let _ = events.send(WingEvent::BalanceMeasured(Err(format!(
-                        "could not restore the speaker solo pans before the center check: {e}"
-                    ))));
-                    continue;
-                }
                 let result = run_balance(
                     &mut controller,
                     &channels,
@@ -1437,9 +1390,14 @@ fn run(commands: Receiver<WingCommand>, events: Sender<WingEvent>, cancel: Arc<A
                     .map_err(err);
                 let _ = events.send(WingEvent::GeqTrimApplied { side, result });
             }
-            WingCommand::SoloSide(side) => {
-                let result = set_solo_side(&mut controller, &mut solo_pans, side);
-                let _ = events.send(WingEvent::SoloSide(result));
+            WingCommand::RestoreIsolation => {
+                controller.set_writes_enabled(true);
+                let result = match isolation.take() {
+                    Some(snapshot) => controller.restore_strip_mutes(&snapshot).map_err(err),
+                    None => Ok(()),
+                };
+                controller.set_writes_enabled(false);
+                let _ = events.send(WingEvent::IsolationRestored(result));
             }
             WingCommand::SetMainBalance(balance) => {
                 let result = controller.set_main_balance(balance).map_err(err);
@@ -1500,9 +1458,10 @@ fn run(commands: Receiver<WingCommand>, events: Sender<WingEvent>, cancel: Arc<A
                     &oscillator,
                     rta_channel,
                     input_channel,
+                    &mut isolation,
                 );
                 match result {
-                    Ok((geq, state, routed, rta_previous, input_gain)) => {
+                    Ok((geq, state, routed, rta_previous, rta_measurement, input_gain)) => {
                         if let Some(previous) = &rta_previous {
                             prepared_rta_previous = Some(previous.clone());
                         }
@@ -1512,14 +1471,36 @@ fn run(commands: Receiver<WingCommand>, events: Sender<WingEvent>, cancel: Arc<A
                             oscillator: state,
                             routed_channels: routed,
                             rta_previous,
+                            rta_measurement,
                             input_gain,
                         });
                     }
                     Err(e) => {
                         let _ = controller.stop_oscillator(oscillator.index);
+                        // A failure after isolation must not leave the console
+                        // muted; put the captured states back before reporting.
+                        if let Some(snapshot) = isolation.take() {
+                            controller.set_writes_enabled(true);
+                            let _ = controller.restore_strip_mutes(&snapshot);
+                        }
+                        // begin_measurement opened the write gate before this
+                        // command. Close it in the worker too, so a failed
+                        // preparation cannot leave writes enabled even if the
+                        // app misses or delays the error event.
+                        controller.set_writes_enabled(false);
                         let _ = events.send(WingEvent::Error(e));
                     }
                 }
+            }
+            WingCommand::PrepareNoiseFloor {
+                rta_channel,
+                input_channel,
+            } => {
+                let result = prepare_noise_floor(&mut controller, rta_channel, input_channel);
+                if let Ok((Some(previous), _, _)) = &result {
+                    prepared_rta_previous = Some(previous.clone());
+                }
+                let _ = events.send(WingEvent::NoiseFloorPrepared { result });
             }
             WingCommand::ApplyGeq {
                 slot,
@@ -1568,13 +1549,15 @@ fn prepare_measurement(
     oscillator: &OscillatorConfig,
     rta_channel: Option<u8>,
     input_channel: u8,
+    isolation: &mut Option<IsolationSnapshot>,
 ) -> Result<
     (
         GeqState,
         OscillatorState,
         Vec<u8>,
         Option<RtaConfig>,
-        Option<f64>,
+        Option<RtaConfig>,
+        f64,
     ),
     String,
 > {
@@ -1601,11 +1584,58 @@ fn prepare_measurement(
                 .into(),
         );
     }
-    let rta_previous = match rta_channel {
-        Some(channel) => Some(controller.configure_rta_measurement(channel).map_err(err)?),
-        None => None,
+    // Isolate the speaker under test before the test signal becomes audible:
+    // every other input channel and every other output strip is muted, while
+    // the reference mic, the oscillator feed and the target stay live. Automatic
+    // runs measure several passes, so an isolation for the same target is kept
+    // instead of being re-snapshotted (which would capture our own mutes as the
+    // "original" state and fail to restore them).
+    if isolation.as_ref().map(|s| s.target) != Some(destination) {
+        if let Some(previous) = isolation.take() {
+            controller.restore_strip_mutes(&previous).map_err(err)?;
+        }
+        match controller.isolate_for_measurement(destination, input_channel, &routed) {
+            Ok(snapshot) => *isolation = Some(snapshot),
+            Err(e) => {
+                return Err(format!(
+                    "could not mute the other console channels: {}",
+                    err(e)
+                ))
+            }
+        }
+    }
+    // Keep both the previous configuration (for restoration) and the one the
+    // console actually holds after the verified writes. The latter is what the
+    // app records as the measurement path for this position.
+    let mut rta_previous = None;
+    let mut rta_measurement = None;
+    if let Some(channel) = rta_channel {
+        rta_previous = Some(controller.configure_rta_measurement(channel).map_err(err)?);
+        match controller.read_rta_config() {
+            Ok(config) => rta_measurement = Some(config),
+            Err(e) => {
+                if let Some(previous) = &rta_previous {
+                    let _ = controller.restore_rta_config(previous);
+                }
+                return Err(err(e));
+            }
+        }
+    }
+    // A measurement with an unknown preamp cannot be compared with a saved
+    // floor or another spatial position. Refuse it instead of silently reusing
+    // a stale gain from an earlier read.
+    let input_gain = match controller.read_input_gain(input_channel) {
+        Ok(gain) => gain,
+        Err(e) => {
+            if let Some(previous) = &rta_previous {
+                let _ = controller.restore_rta_config(previous);
+            }
+            return Err(format!(
+                "could not read the reference-mic preamp gain: {}",
+                err(e)
+            ));
+        }
     };
-    let input_gain = controller.read_input_gain(input_channel).ok();
     let prepared = (|| -> Result<OscillatorState, String> {
         controller
             .configure_oscillator(
@@ -1618,18 +1648,79 @@ fn prepare_measurement(
         controller.start_oscillator(oscillator.index).map_err(err)
     })();
     match prepared {
-        Ok(state) => Ok((current, state, routed, rta_previous, input_gain)),
+        Ok(state) => Ok((
+            current,
+            state,
+            routed,
+            rta_previous,
+            rta_measurement,
+            input_gain,
+        )),
         Err(e) => {
             let _ = controller.stop_oscillator(oscillator.index);
             // The RTA was already repointed at the measurement input. Put it
             // back before reporting the failure so a later attempt or an
             // unrelated measurement is not left with the wrong source.
-            if let Some(previous) = rta_previous {
-                let _ = controller.restore_rta_config(&previous);
+            if let Some(previous) = &rta_previous {
+                let _ = controller.restore_rta_config(previous);
             }
             Err(e)
         }
     }
+}
+
+/// Prepare a signal-off capture: verify both oscillators are muted, point the
+/// RTA at the measurement input and read the preamp so the floor is comparable
+/// with the measurement it will be checked against. The oscillator is never
+/// started here.
+fn prepare_noise_floor(
+    controller: &mut WingController<LibwingTransport>,
+    rta_channel: Option<u8>,
+    input_channel: u8,
+) -> Result<NoiseFloorPrepared, String> {
+    if !controller.writes_enabled() {
+        return Err("writes were not enabled for this action".into());
+    }
+    for index in 1..=2u8 {
+        let state = controller.read_oscillator(index).map_err(err)?;
+        if !state.muted {
+            return Err(format!(
+                "OSC{index} is still running ({}). Mute the test signal before capturing a \
+                 signal-off noise floor.",
+                state.mode
+            ));
+        }
+    }
+    let mut rta_previous = None;
+    let mut rta_measurement = None;
+    if let Some(channel) = rta_channel {
+        let previous = controller.configure_rta_measurement(channel).map_err(err)?;
+        rta_previous = Some(previous);
+        match controller.read_rta_config() {
+            Ok(config) => rta_measurement = Some(config),
+            Err(e) => {
+                if let Some(previous) = &rta_previous {
+                    let _ = controller.restore_rta_config(previous);
+                }
+                return Err(err(e));
+            }
+        }
+    }
+    // The floor is only meaningful when the preamp it was captured at is known.
+    // Refuse the capture rather than labelling it with a stale gain.
+    let input_gain = match controller.read_input_gain(input_channel) {
+        Ok(gain) => gain,
+        Err(e) => {
+            if let Some(previous) = &rta_previous {
+                let _ = controller.restore_rta_config(previous);
+            }
+            return Err(format!(
+                "could not read the reference-mic preamp gain: {}",
+                err(e)
+            ));
+        }
+    };
+    Ok((rta_previous, rta_measurement, input_gain))
 }
 
 /// Change the preamp with the test noise muted so a large correction cannot

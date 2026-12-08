@@ -29,7 +29,8 @@ use egui::Color32;
 use geq::{band_label, GeqModel, GeqState};
 use measurement::{
     FrequencyResponse, MeasurementConfig, MeasurementResult, MeasurementSession, MicCalibration,
-    QualityIssue, QualityReport, ResponsePoint,
+    NoiseFloorSession, QualityIssue, QualityReport, ResponsePoint, SpatialCapture,
+    MIN_NOISE_FLOOR_SECONDS,
 };
 use optimizer::{optimize, EqProposal, OptimizerConfig};
 use storage::{
@@ -46,29 +47,53 @@ use audio_service::{AudioCommand, AudioDiagnostic, AudioEvent, AudioService, Cap
 use measurement_binding::MeasurementBinding;
 use mic_permission::MicPermission;
 use wing_service::{
-    match_check, pair_trim_plans, BalanceResult, OscillatorConfig, PairTrimPlan, SideBinding,
-    TrimMatchKind, WingCommand, WingEvent, WingService, GAIN_MAX_DB, GAIN_MIN_DB,
-    GAIN_WINDOW_HIGH_DB, GAIN_WINDOW_LOW_DB, PAIR_LEVEL_TOLERANCE_DB, RESPONSE_AVG_TOLERANCE_DB,
-    RESPONSE_WORST_TOLERANCE_DB,
+    match_check, pair_trim_plans, BalanceResult, NoiseFloorPrepared, OscillatorConfig,
+    PairTrimPlan, SideBinding, TrimMatchKind, WingCommand, WingEvent, WingService, GAIN_MAX_DB,
+    GAIN_MIN_DB, GAIN_WINDOW_HIGH_DB, GAIN_WINDOW_LOW_DB, PAIR_LEVEL_TOLERANCE_DB,
+    RESPONSE_AVG_TOLERANCE_DB, RESPONSE_WORST_TOLERANCE_DB,
 };
 
-const BG: Color32 = Color32::from_rgb(8, 10, 13);
+// WING console palette: layered graphite surfaces, warm white lettering and a
+// softer amber control highlight. Blue is deliberately absent from the primary
+// controls so the app reads like a WING surface rather than a generic dark
+// dashboard. The extra surface steps (BG → PANEL → PANEL_ALT → FIELD) carry the
+// hierarchy now that corners are rounded; without them rounded cards on a
+// near-black field look like outlines rather than raised panels.
+const BG: Color32 = Color32::from_rgb(13, 14, 16);
 /// Pseudo FX slot for the destination's built-in PIA 560 EQ. The controller
 /// routes slot 0 through the bus/matrix/main EQ instead of `/fx/0`.
 pub(crate) const PIA_SLOT: u8 = 0;
-const PANEL: Color32 = Color32::from_rgb(15, 19, 24);
-const PANEL_ALT: Color32 = Color32::from_rgb(22, 27, 33);
-const BORDER: Color32 = Color32::from_rgb(40, 48, 58);
-const TEXT: Color32 = Color32::from_rgb(235, 240, 245);
-const MUTED: Color32 = Color32::from_rgb(138, 150, 162);
-const ACCENT: Color32 = Color32::from_rgb(0, 199, 209);
-const ACCENT_DARK: Color32 = Color32::from_rgb(0, 104, 111);
-const TARGET_COLOR: Color32 = Color32::from_rgb(87, 166, 255);
-const PREDICTED_COLOR: Color32 = Color32::from_rgb(67, 209, 125);
-const MEASURED_COLOR: Color32 = Color32::from_rgb(213, 221, 229);
-const WARN: Color32 = Color32::from_rgb(255, 176, 32);
-const DANGER: Color32 = Color32::from_rgb(255, 93, 98);
-const OK: Color32 = Color32::from_rgb(53, 208, 127);
+const PANEL: Color32 = Color32::from_rgb(23, 25, 29);
+const PANEL_ALT: Color32 = Color32::from_rgb(31, 34, 39);
+const FIELD: Color32 = Color32::from_rgb(38, 41, 47);
+const FIELD_HOVER: Color32 = Color32::from_rgb(49, 53, 60);
+const BORDER: Color32 = Color32::from_rgb(58, 63, 71);
+const TEXT: Color32 = Color32::from_rgb(238, 236, 231);
+const MUTED: Color32 = Color32::from_rgb(157, 162, 171);
+const ACCENT: Color32 = Color32::from_rgb(230, 180, 60);
+const ACCENT_DARK: Color32 = Color32::from_rgb(74, 57, 16);
+/// Selected rows and chips: an amber-tinted surface instead of a full gold
+/// fill. Large solid-gold blocks read as warnings; a tint keeps the navigation
+/// calm while the accent still marks the active item.
+const ACCENT_SOFT: Color32 = Color32::from_rgb(47, 40, 24);
+const TARGET_COLOR: Color32 = Color32::from_rgb(255, 214, 92);
+const PREDICTED_COLOR: Color32 = Color32::from_rgb(112, 219, 142);
+const MEASURED_COLOR: Color32 = Color32::from_rgb(244, 241, 232);
+const WARN: Color32 = Color32::from_rgb(242, 164, 58);
+const DANGER: Color32 = Color32::from_rgb(236, 100, 100);
+const OK: Color32 = Color32::from_rgb(86, 199, 124);
+const METER_OFF: Color32 = Color32::from_rgb(47, 50, 56);
+const GRID_LINE: Color32 = Color32::from_rgb(82, 78, 68);
+const GEQ_CURRENT: Color32 = Color32::from_rgb(112, 106, 92);
+const GEQ_IDLE: Color32 = Color32::from_rgb(70, 67, 60);
+
+// One radius family for the whole interface: cards are larger than the
+// controls inside them, navigation rows sit between the two, and pills are
+// clamped to half their height by the painter.
+pub(crate) const RADIUS_CARD: f32 = 12.0;
+pub(crate) const RADIUS_NAV: f32 = 10.0;
+pub(crate) const RADIUS_CONTROL: f32 = 8.0;
+pub(crate) const RADIUS_PILL: f32 = 999.0;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Tab {
@@ -97,12 +122,231 @@ enum MeasureState {
         session: Box<MeasurementSession>,
         started: Instant,
     },
+    FloorStarting {
+        started: Instant,
+    },
+    FloorCapturing {
+        session: Box<NoiseFloorSession>,
+        started: Instant,
+    },
+    /// Signal-off floor captured at the start of a measurement, before the
+    /// oscillator is restarted for the actual capture.
+    PreFloorCapturing {
+        session: Box<NoiseFloorSession>,
+        started: Instant,
+    },
 }
 
 impl MeasureState {
     fn active(&self) -> bool {
         !matches!(self, MeasureState::Idle)
     }
+}
+
+/// One multi-position set captured through a single console binding. The
+/// positions are kept until the operator explicitly builds the average, so a
+/// bad position can be removed instead of silently entering the curve.
+struct SpatialSession {
+    capture: SpatialCapture,
+    binding: MeasurementBinding,
+    /// Captured after the first accepted position. Later positions must match
+    /// the same source, channel, preamp, oscillator setup, measurement config
+    /// and GEQ state or the average would mix incomparable captures.
+    context: Option<SpatialContext>,
+}
+
+/// The input path shared by spatial positions and noise-floor snapshots.
+/// Everything here changes what the microphone actually measured. The GEQ and
+/// oscillator setup are spatial-only extensions; the floor is captured with the
+/// oscillator muted and the correction unchanged.
+#[derive(Clone, Debug, PartialEq)]
+struct InputPathContext {
+    source: MeasurementSource,
+    mic_channel: u8,
+    /// CoreAudio input channel used by the USB fallback.
+    usb_input_channel: usize,
+    audio_device: Option<String>,
+    preamp_gain_db: f64,
+    config: MeasurementConfig,
+    /// Name plus the actual calibration points. A same-named but different
+    /// calibration would otherwise pass the measurement's name-only check.
+    calibration: Option<String>,
+    /// Console RTA configuration the worker wrote and verified. `None` for the
+    /// USB path, which has no console RTA. Without this, a capture taken after
+    /// someone changed the console RTA source, tap, detector, auto-gain or
+    /// decay could be combined with a different measurement path.
+    rta: Option<RtaConfig>,
+}
+
+/// The name plus every calibration point. A same-named but different
+/// calibration must not pass a name-only comparison.
+fn calibration_signature(app: &AutoEqApp) -> Option<String> {
+    app.calibration.as_ref().map(|calibration| {
+        format!(
+            "{}|{}",
+            calibration.name,
+            calibration
+                .points
+                .iter()
+                .map(|(frequency, gain)| format!("{frequency:.6}:{gain:.6}"))
+                .collect::<Vec<_>>()
+                .join(",")
+        )
+    })
+}
+
+impl InputPathContext {
+    fn capture(app: &AutoEqApp) -> Option<Self> {
+        Some(Self {
+            source: app.settings.measurement_source,
+            mic_channel: app.settings.mic_channel,
+            usb_input_channel: app.settings.input_channel,
+            audio_device: app.settings.audio_device.clone(),
+            preamp_gain_db: app.input_gain?,
+            config: app.measurement_config(),
+            calibration: calibration_signature(app),
+            rta: app.measurement_rta.clone(),
+        })
+    }
+
+    fn mismatch(&self, other: &Self) -> Option<&'static str> {
+        if self.source != other.source {
+            return Some("the measurement source changed");
+        }
+        if self.mic_channel != other.mic_channel {
+            return Some("the reference-mic input channel changed");
+        }
+        if self.usb_input_channel != other.usb_input_channel {
+            return Some("the USB input channel changed");
+        }
+        if self.audio_device != other.audio_device {
+            return Some("the USB audio device changed");
+        }
+        if (self.preamp_gain_db - other.preamp_gain_db).abs() > 1e-9 {
+            return Some("the reference-mic preamp gain changed");
+        }
+        if self.config != other.config {
+            return Some("the measurement time, range or smoothing changed");
+        }
+        if self.calibration != other.calibration {
+            return Some("the microphone calibration changed");
+        }
+        if !optional_rta_matches(&self.rta, &other.rta) {
+            return Some("the console RTA measurement configuration changed");
+        }
+        None
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct SpatialContext {
+    path: InputPathContext,
+    /// Oscillator-fed console channels the prepare step verified.
+    routed_channels: Vec<u8>,
+    oscillator_index: u8,
+    oscillator_mode: String,
+    oscillator_level_db: f64,
+    geq: GeqState,
+}
+
+impl SpatialContext {
+    fn capture(app: &AutoEqApp) -> Option<Self> {
+        Some(Self {
+            path: InputPathContext::capture(app)?,
+            routed_channels: app.routed_channels.clone(),
+            oscillator_index: app.settings.oscillator_index,
+            oscillator_mode: app.settings.oscillator_mode.clone(),
+            oscillator_level_db: app.settings.oscillator_level_db,
+            geq: app.measurement_geq.clone()?,
+        })
+    }
+
+    fn summary(&self) -> String {
+        let source = match self.path.source {
+            MeasurementSource::WingNetwork => "WING network",
+            MeasurementSource::UsbAudio => "USB audio",
+        };
+        format!(
+            "{source} CH{} · preamp {:+.1} dB · oscillator {} {:+.1} dB",
+            self.path.mic_channel,
+            self.path.preamp_gain_db,
+            self.oscillator_mode,
+            self.oscillator_level_db
+        )
+    }
+
+    fn mismatch_other(&self, other: &Self) -> Option<&'static str> {
+        if let Some(reason) = self.path.mismatch(&other.path) {
+            return Some(reason);
+        }
+        if self.routed_channels != other.routed_channels {
+            return Some("the oscillator-fed channel routing changed");
+        }
+        if self.oscillator_index != other.oscillator_index
+            || self.oscillator_mode != other.oscillator_mode
+            || (self.oscillator_level_db - other.oscillator_level_db).abs() > 1e-9
+        {
+            return Some("the oscillator setup changed");
+        }
+        if self.geq != other.geq {
+            return Some("the GEQ state changed");
+        }
+        None
+    }
+}
+
+/// The console a saved floor belongs to. The host alone is not enough: a
+/// replacement console can reuse the same address, and its input chain is not
+/// the one the floor was captured through.
+#[derive(Clone, Debug, PartialEq)]
+struct ConsoleKey {
+    host: String,
+    serial: String,
+}
+
+/// The signal path a signal-off noise-floor snapshot belongs to. It excludes
+/// the oscillator and GEQ because the floor is captured with the test signal
+/// muted and the correction unchanged; neither changes the input noise. It
+/// includes the console identity so a floor captured on a different console is
+/// never reused after a reconnect.
+#[derive(Clone, Debug, PartialEq)]
+struct NoiseFloorContext {
+    console: Option<ConsoleKey>,
+    path: InputPathContext,
+}
+
+impl NoiseFloorContext {
+    fn capture(app: &AutoEqApp) -> Option<Self> {
+        Some(Self {
+            console: app.identity.as_ref().map(|identity| ConsoleKey {
+                host: identity.host.clone(),
+                serial: identity.serial.clone(),
+            }),
+            path: InputPathContext::capture(app)?,
+        })
+    }
+
+    fn mismatch(&self, other: &Self) -> Option<&'static str> {
+        if self.console != other.console {
+            return Some("the console changed");
+        }
+        self.path.mismatch(&other.path)
+    }
+}
+
+fn optional_rta_matches(actual: &Option<RtaConfig>, expected: &Option<RtaConfig>) -> bool {
+    match (actual, expected) {
+        (Some(actual), Some(expected)) => rta_configs_match(actual, expected),
+        (None, None) => true,
+        _ => false,
+    }
+}
+
+/// A captured floor kept together with the path it is valid for.
+#[derive(Clone)]
+struct StoredNoiseFloor {
+    floor: measurement::NoiseFloor,
+    context: NoiseFloorContext,
 }
 
 fn next_measurement_gain(gain_db: f64) -> Option<f64> {
@@ -202,6 +446,7 @@ impl CenterMatch {
 
 struct AutoEqApp {
     tab: Tab,
+    brand_icon: egui::TextureHandle,
     setup_step: usize,
     target_editor_open: bool,
     storage: Option<Storage>,
@@ -263,6 +508,16 @@ struct AutoEqApp {
     last_rta_restart: Instant,
     last_rta_config_check: Instant,
     rta_config_before: Option<RtaConfig>,
+    /// The RTA configuration the worker verified for the current/last
+    /// measurement preparation. It is part of the spatial and noise-floor
+    /// context, and the periodic drift check compares against it.
+    measurement_rta: Option<RtaConfig>,
+    /// Console RTA to restore after a signal-off floor capture.
+    floor_rta_before: Option<RtaConfig>,
+    noise_floor: Option<StoredNoiseFloor>,
+    /// Why the saved floor was not applied to the latest measurement, shown in
+    /// Measure instead of overwriting a more important toast.
+    noise_floor_note: Option<String>,
     /// RTA configuration captured by a center sweep. Unlike a normal
     /// measurement, the sweep restores it in the worker; keeping a copy lets a
     /// lost connection or quit queue the restore instead of leaving the console
@@ -281,6 +536,17 @@ struct AutoEqApp {
     measurement_binding: MeasurementBinding,
     measurement_id: Option<String>,
     allow_loopback: bool,
+    /// Manual multi-position capture. Auto-tune intentionally remains a
+    /// single-position process; the operator moves the mic between manual
+    /// captures and decides when the set is complete.
+    spatial_mode: bool,
+    /// Optional measurement tools expanded on the Measure page.
+    measure_show_more: bool,
+    spatial_session: Option<SpatialSession>,
+    /// Context captured when the worker confirms the measurement preparation.
+    /// It is consumed by the next accepted or rejected position, so later
+    /// oscillator/RTA cleanup cannot change what the position is compared with.
+    spatial_prepared_context: Option<SpatialContext>,
 
     target: TargetCurve,
     saved_curves: Vec<SavedCurve>,
@@ -316,10 +582,16 @@ struct AutoEqApp {
     balance_result: Option<BalanceResult>,
     balance_running: bool,
     center_match: CenterMatch,
-    /// Speaker side whose noise is currently panned hard at the console.
-    /// Confirmed by the worker; a pending request leaves this unchanged.
-    solo_side: Option<PairSide>,
-    solo_pending: bool,
+}
+
+/// The packaged icon bitmap, decoded once and shared by the Dock icon and the
+/// in-app mark.
+fn bundled_app_icon() -> &'static egui::IconData {
+    static ICON: std::sync::OnceLock<egui::IconData> = std::sync::OnceLock::new();
+    ICON.get_or_init(|| {
+        eframe::icon_data::from_png_bytes(include_bytes!("../../../macos/AppIcon.png"))
+            .expect("the bundled app icon is a valid PNG")
+    })
 }
 
 fn main() -> eframe::Result<()> {
@@ -338,6 +610,44 @@ fn main() -> eframe::Result<()> {
             }
             Err(e) => {
                 eprintln!("FAIL: {e}");
+                std::process::exit(1);
+            }
+        };
+    }
+
+    let args: Vec<String> = std::env::args().collect();
+    if let Some(position) = args.iter().position(|arg| arg == "--wing-rta-probe") {
+        let host = match args.get(position + 1) {
+            Some(host) if !host.starts_with("--") => host.clone(),
+            _ => {
+                eprintln!("usage: wing-autoeq --wing-rta-probe <host> [--channel N] [--seconds N]");
+                std::process::exit(2);
+            }
+        };
+        let channel = match argument_value(&args, "--channel") {
+            Some(value) => match value.parse::<u8>() {
+                Ok(channel) if (1..=48).contains(&channel) => channel,
+                _ => {
+                    eprintln!("--channel must be a WING input channel from 1 to 48");
+                    std::process::exit(2);
+                }
+            },
+            None => 1,
+        };
+        let seconds = match argument_value(&args, "--seconds") {
+            Some(value) => match value.parse::<f64>() {
+                Ok(seconds) if (1.0..=60.0).contains(&seconds) => seconds,
+                _ => {
+                    eprintln!("--seconds must be between 1 and 60");
+                    std::process::exit(2);
+                }
+            },
+            None => 10.0,
+        };
+        return match wing_rta_probe(&host, channel, seconds) {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                eprintln!("RTA probe failed: {error}");
                 std::process::exit(1);
             }
         };
@@ -376,10 +686,15 @@ fn main() -> eframe::Result<()> {
         };
     }
 
+    let inner_size = [1460.0, 960.0];
+    // eframe falls back to its own default icon and installs it at runtime,
+    // which overrides the bundle icon in the Dock. Supplying the packaged art
+    // keeps the Dock, window and About panel on the same mark.
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([1460.0, 960.0])
+            .with_inner_size(inner_size)
             .with_min_inner_size([1120.0, 720.0])
+            .with_icon(bundled_app_icon().clone())
             .with_title("WING AutoEQ"),
         ..Default::default()
     };
@@ -388,6 +703,88 @@ fn main() -> eframe::Result<()> {
         options,
         Box::new(|cc| Ok(Box::new(AutoEqApp::new(cc)))),
     )
+}
+
+fn argument_value(args: &[String], name: &str) -> Option<String> {
+    args.iter()
+        .position(|arg| arg == name)
+        .and_then(|index| args.get(index + 1))
+        .cloned()
+}
+
+/// Read-only WING RTA capture for hardware/protocol work. It deliberately
+/// never enables writes: it only subscribes to the meter and prints one JSON
+/// object per frame, so a capture can be compared with the console screen and
+/// an independent analyzer without changing the show file.
+fn wing_rta_probe(host: &str, channel: u8, seconds: f64) -> Result<(), String> {
+    use std::io::Write;
+    use wing_controller::WingController;
+
+    let mut controller = WingController::new(wing_controller::LibwingTransport::new());
+    let identity = controller
+        .connect(host)
+        .map_err(|e| format!("connect: {e}"))?;
+    controller
+        .set_rta_channel(channel)
+        .map_err(|e| format!("subscribe to RTA channel {channel}: {e}"))?;
+    eprintln!(
+        "connected to {} ({}, firmware {}) · RTA CH{} · {:.1} s",
+        identity.name, identity.host, identity.firmware, channel, seconds
+    );
+    let started = Instant::now();
+    let mut last_seq = None;
+    let mut frames = 0u64;
+    let stdout = std::io::stdout();
+    let mut out = stdout.lock();
+    let mut last_print = Instant::now();
+    while started.elapsed().as_secs_f64() < seconds {
+        match controller.read_rta() {
+            Ok(frame) => {
+                if last_seq == Some(frame.seq) {
+                    // read_rta can return the same snapshot immediately; without
+                    // a short wait this loop would burn a core between frames.
+                    std::thread::sleep(Duration::from_millis(10));
+                    continue;
+                }
+                last_seq = Some(frame.seq);
+                frames += 1;
+                let elapsed = started.elapsed().as_secs_f64();
+                let bands: Vec<f64> = frame.bands_db.to_vec();
+                let json = serde_json::json!({
+                    "elapsed_s": elapsed,
+                    "seq": frame.seq,
+                    "channel": frame.channel,
+                    "input_db": frame.input_db,
+                    "bands_db": bands,
+                    "frequency_hz": (0..120).map(|i| 20.0 * 2f64.powf(i as f64 / 12.0)).collect::<Vec<_>>(),
+                });
+                writeln!(out, "{json}").map_err(|e| format!("write capture: {e}"))?;
+                if last_print.elapsed() >= Duration::from_millis(250) {
+                    last_print = Instant::now();
+                    eprintln!(
+                        "frame {} · seq {} · input {:.1} dB · {} bands",
+                        frames,
+                        frame.seq,
+                        frame.input_db,
+                        frame.bands_db.len()
+                    );
+                }
+            }
+            Err(e) => {
+                eprintln!("RTA read warning ({frames} frames so far): {e}");
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        }
+    }
+    controller.disconnect();
+    eprintln!("captured {frames} frames; no console writes were enabled");
+    if frames == 0 {
+        return Err(
+            "connected, but no RTA frames arrived; check the RTA source and channel subscription"
+                .into(),
+        );
+    }
+    Ok(())
 }
 
 fn selftest() -> Result<(), String> {
@@ -439,9 +836,61 @@ fn selftest() -> Result<(), String> {
     Ok(())
 }
 
+/// Saved curves carry file-style names, so `villas_mains_house_curve` should
+/// read as "Villas mains house" in the guided path. The stored name is
+/// untouched; this is display only.
+pub(crate) fn friendly_curve_name(name: &str) -> String {
+    let trimmed = name
+        .trim()
+        .trim_end_matches("_curve")
+        .trim_end_matches(" curve")
+        .replace(['_', '-'], " ");
+    let words = trimmed.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut chars = words.chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().chain(chars).collect(),
+        None => "Custom target".into(),
+    }
+}
+
+#[cfg(test)]
+mod friendly_curve_name_tests {
+    use super::friendly_curve_name;
+
+    #[test]
+    fn strips_file_style_suffixes() {
+        assert_eq!(
+            friendly_curve_name("villas_mains_only_house_curve"),
+            "Villas mains only house"
+        );
+    }
+
+    #[test]
+    fn keeps_plain_names() {
+        assert_eq!(friendly_curve_name("Flat"), "Flat");
+        assert_eq!(friendly_curve_name("warm-top"), "Warm top");
+    }
+
+    #[test]
+    fn empty_names_get_a_label() {
+        assert_eq!(friendly_curve_name("   "), "Custom target");
+    }
+}
+
 impl AutoEqApp {
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
         ui::common::configure_style(&cc.egui_ctx);
+        // The header mark is the packaged icon itself, so it cannot drift from
+        // the Dock artwork.
+        let icon = bundled_app_icon();
+        let brand_icon = cc.egui_ctx.load_texture(
+            "app-icon",
+            egui::ColorImage::from_rgba_unmultiplied(
+                [icon.width as usize, icon.height as usize],
+                &icon.rgba,
+            ),
+            egui::TextureOptions::LINEAR,
+        );
 
         let mut toast = None;
         let storage = match Storage::open_default() {
@@ -472,9 +921,33 @@ impl AutoEqApp {
         // never inherit a previous session's yes.
         settings.mic_preflight_confirmed = false;
         settings.usb_preflight_confirmed = false;
+        Self::base(
+            storage,
+            settings,
+            settings_writable,
+            toast,
+            AudioService::spawn(),
+            WingService::spawn(),
+            brand_icon,
+        )
+    }
+
+    /// Build the app state around already-constructed services. Tests use this
+    /// with disconnected service handles to drive the real workflow methods
+    /// without a console, audio device or the user's storage file.
+    fn base(
+        storage: Option<Storage>,
+        settings: AppSettings,
+        settings_writable: bool,
+        toast: Option<(String, bool)>,
+        audio: AudioService,
+        wing: WingService,
+        brand_icon: egui::TextureHandle,
+    ) -> Self {
         let initial_mic_channel = settings.mic_channel;
         let mut app = Self {
             tab: Tab::Start,
+            brand_icon,
             setup_step: 0,
             target_editor_open: false,
             storage,
@@ -482,8 +955,8 @@ impl AutoEqApp {
             settings_writable,
             pending_disconnect_warning: None,
             toast,
-            audio: AudioService::spawn(),
-            wing: WingService::spawn(),
+            audio,
+            wing,
             devices: Vec::new(),
             audio_status: EngineStatus::default(),
             audio_diagnostic: None,
@@ -522,6 +995,10 @@ impl AutoEqApp {
             last_rta_restart: Instant::now(),
             last_rta_config_check: Instant::now(),
             rta_config_before: None,
+            measurement_rta: None,
+            floor_rta_before: None,
+            noise_floor: None,
+            noise_floor_note: None,
             center_rta_before: None,
             center_gain_before: None,
             late_prepare_restore: None,
@@ -535,6 +1012,10 @@ impl AutoEqApp {
             measurement_binding: MeasurementBinding::default(),
             measurement_id: None,
             allow_loopback: false,
+            spatial_mode: false,
+            measure_show_more: false,
+            spatial_session: None,
+            spatial_prepared_context: None,
             target: TargetCurve::flat(),
             saved_curves: Vec::new(),
             selected_curve_id: None,
@@ -563,8 +1044,6 @@ impl AutoEqApp {
             balance_result: None,
             balance_running: false,
             center_match: CenterMatch::default(),
-            solo_side: None,
-            solo_pending: false,
         };
         app.insert_point = app.settings.insert_point;
         app.destination = app.settings.destination;
@@ -714,7 +1193,7 @@ impl AutoEqApp {
         if self.selected_curve_id.is_none() && self.target.name.eq_ignore_ascii_case("flat") {
             "Flat response".into()
         } else {
-            self.target.name.clone()
+            friendly_curve_name(&self.target.name)
         }
     }
 
@@ -812,6 +1291,12 @@ impl AutoEqApp {
                 .unwrap_or(false)
     }
 
+    /// Put back the channel and output mutes the measurement applied. Safe to
+    /// call when nothing was muted: the worker answers Ok without writing.
+    fn restore_console_isolation(&mut self) {
+        self.wing.send(WingCommand::RestoreIsolation);
+    }
+
     fn restore_rta_after_measurement(&mut self) {
         let Some(config) = self.rta_config_before.take() else {
             return;
@@ -829,7 +1314,11 @@ impl AutoEqApp {
         }
         let state = std::mem::replace(&mut self.measure_state, MeasureState::Idle);
         let mut finished: Option<MeasurementSession> = None;
+        let mut finished_floor: Option<NoiseFloorSession> = None;
+        let mut finished_pre_floor: Option<NoiseFloorSession> = None;
         let mut stop_noise = false;
+        let mut floor_aborted = false;
+        let mut pre_floor_aborted: Option<String> = None;
         let mut message: Option<(String, bool)> = None;
 
         let next = match state {
@@ -862,6 +1351,29 @@ impl AutoEqApp {
                         started,
                         routed,
                         gain_steps,
+                    }
+                } else if self.spatial_gain_locked() {
+                    // The first position established the preamp context. Do not
+                    // move it again: a gain change would silently reweight the
+                    // power average. An out-of-window position will fail the
+                    // normal quality gate instead.
+                    match MeasurementSession::new(
+                        self.measurement_config(),
+                        self.calibration.as_ref().map(|c| c.name.clone()),
+                        now_epoch(),
+                    ) {
+                        Ok(session) => {
+                            self.ok("WING RTA signal acquired; measurement started.");
+                            MeasureState::Capturing {
+                                session: Box::new(session),
+                                started: Instant::now(),
+                            }
+                        }
+                        Err(e) => {
+                            stop_noise = true;
+                            message = Some((format!("Could not start measurement: {e}"), true));
+                            MeasureState::Idle
+                        }
                     }
                 } else if frame.input_db > GAIN_WINDOW_HIGH_DB {
                     if self.lower_measurement_gain(&mut gain_steps) {
@@ -960,6 +1472,49 @@ impl AutoEqApp {
                 },
                 None => MeasureState::Capturing { session, started },
             },
+            MeasureState::FloorCapturing {
+                mut session,
+                started,
+            } => match rta_spectrum_frame(&frame, frame.seq, self.calibration.as_ref()) {
+                Some(spectrum) => match session.push(&spectrum, self.rta_frame_dt_s) {
+                    Ok(()) => {
+                        if session.progress().ready {
+                            finished_floor = Some(*session);
+                            stop_noise = true;
+                            MeasureState::Idle
+                        } else {
+                            MeasureState::FloorCapturing { session, started }
+                        }
+                    }
+                    Err(e) => {
+                        stop_noise = true;
+                        floor_aborted = true;
+                        message = Some((format!("Noise-floor capture failed: {e}"), true));
+                        MeasureState::Idle
+                    }
+                },
+                None => MeasureState::FloorCapturing { session, started },
+            },
+            MeasureState::PreFloorCapturing {
+                mut session,
+                started,
+            } => match rta_spectrum_frame(&frame, frame.seq, self.calibration.as_ref()) {
+                Some(spectrum) => match session.push(&spectrum, self.rta_frame_dt_s) {
+                    Ok(()) => {
+                        if session.progress().ready {
+                            finished_pre_floor = Some(*session);
+                            MeasureState::Idle
+                        } else {
+                            MeasureState::PreFloorCapturing { session, started }
+                        }
+                    }
+                    Err(e) => {
+                        pre_floor_aborted = Some(format!("Noise-floor capture failed: {e}"));
+                        MeasureState::Idle
+                    }
+                },
+                None => MeasureState::PreFloorCapturing { session, started },
+            },
             other => other,
         };
         self.measure_state = next;
@@ -972,8 +1527,24 @@ impl AutoEqApp {
             self.wing.send(WingCommand::EnableWrites(false));
             self.restore_rta_after_measurement();
         }
+        if floor_aborted {
+            // The floor capture repointed the console RTA. Restore the previous
+            // configuration even when no floor is produced. The stop block above
+            // has already closed the write gate.
+            self.restore_noise_floor_rta();
+        }
+        if let Some(reason) = pre_floor_aborted {
+            self.abort_measurement(reason);
+            return;
+        }
         if let Some((msg, err)) = message {
             self.set_toast(msg, err);
+        }
+        if let Some(session) = finished_floor {
+            self.finish_noise_floor(session);
+        }
+        if let Some(session) = finished_pre_floor {
+            self.finish_pre_measurement_floor(session);
         }
         if let Some(session) = finished {
             self.finish_session(session);
@@ -1042,7 +1613,11 @@ impl AutoEqApp {
         }
         let state = std::mem::replace(&mut self.measure_state, MeasureState::Idle);
         let mut finished: Option<MeasurementSession> = None;
+        let mut finished_floor: Option<NoiseFloorSession> = None;
+        let mut finished_pre_floor: Option<NoiseFloorSession> = None;
         let mut stop_oscillator = false;
+        let mut floor_aborted = false;
+        let mut pre_floor_aborted: Option<String> = None;
         let mut message: Option<(String, bool)> = None;
 
         let next = match state {
@@ -1066,6 +1641,28 @@ impl AutoEqApp {
                             started,
                             routed,
                             gain_steps,
+                        }
+                    }
+                } else if self.spatial_gain_locked() {
+                    // Keep the preamp fixed at the first position's setting. The
+                    // quality gate rejects a clipped or too-quiet position; it
+                    // must not be reweighted by an automatic gain change.
+                    match MeasurementSession::new(
+                        self.measurement_config(),
+                        self.calibration.as_ref().map(|c| c.name.clone()),
+                        now_epoch(),
+                    ) {
+                        Ok(session) => {
+                            self.ok("Signal acquired; measurement started.");
+                            MeasureState::Capturing {
+                                session: Box::new(session),
+                                started: Instant::now(),
+                            }
+                        }
+                        Err(e) => {
+                            stop_oscillator = true;
+                            message = Some((format!("Could not start measurement: {e}"), true));
+                            MeasureState::Idle
                         }
                     }
                 } else if frame.clipped {
@@ -1206,6 +1803,43 @@ impl AutoEqApp {
                     MeasureState::Idle
                 }
             },
+            MeasureState::FloorCapturing {
+                mut session,
+                started,
+            } => match session.push(&frame, dt_s) {
+                Ok(()) => {
+                    if session.progress().ready {
+                        finished_floor = Some(*session);
+                        stop_oscillator = true;
+                        MeasureState::Idle
+                    } else {
+                        MeasureState::FloorCapturing { session, started }
+                    }
+                }
+                Err(e) => {
+                    stop_oscillator = true;
+                    floor_aborted = true;
+                    message = Some((format!("Noise-floor capture failed: {e}"), true));
+                    MeasureState::Idle
+                }
+            },
+            MeasureState::PreFloorCapturing {
+                mut session,
+                started,
+            } => match session.push(&frame, dt_s) {
+                Ok(()) => {
+                    if session.progress().ready {
+                        finished_pre_floor = Some(*session);
+                        MeasureState::Idle
+                    } else {
+                        MeasureState::PreFloorCapturing { session, started }
+                    }
+                }
+                Err(e) => {
+                    pre_floor_aborted = Some(format!("Noise-floor capture failed: {e}"));
+                    MeasureState::Idle
+                }
+            },
             other => other,
         };
         self.measure_state = next;
@@ -1217,8 +1851,25 @@ impl AutoEqApp {
             self.wing.send(WingCommand::StopOscillator(index));
             self.wing.send(WingCommand::EnableWrites(false));
         }
+        if floor_aborted {
+            // The floor capture repointed the console RTA. Restore the previous
+            // configuration even when no floor is produced. The USB path has no
+            // console RTA to restore, so this is a no-op there. The stop block
+            // above has already closed the write gate.
+            self.restore_noise_floor_rta();
+        }
+        if let Some(reason) = pre_floor_aborted {
+            self.abort_measurement(reason);
+            return;
+        }
         if let Some((msg, err)) = message {
             self.set_toast(msg, err);
+        }
+        if let Some(session) = finished_floor {
+            self.finish_noise_floor(session);
+        }
+        if let Some(session) = finished_pre_floor {
+            self.finish_pre_measurement_floor(session);
         }
         if let Some(session) = finished {
             self.finish_session(session);
@@ -1230,58 +1881,602 @@ impl AutoEqApp {
         self.measurement_gain_before = None;
         self.measurement_gain_pending = false;
         match session.finalize() {
-            Ok(result) => {
+            Ok(mut result) => {
+                self.apply_noise_floor(&mut result);
+                if self.spatial_mode && !self.auto_active() {
+                    self.finish_spatial_position(result);
+                    self.measure_state = MeasureState::Idle;
+                    return;
+                }
                 self.measurement_usable = result.usable(self.allow_loopback);
                 self.measurement = Some(result.clone());
                 self.proposal = None;
                 self.proposal_expected = None;
-                self.save_measurement_record(&result);
-                if self.measurement_usable {
-                    self.ok("Measurement complete. Review it, then generate a correction.");
-                } else {
-                    self.error(
-                        "Measurement completed but failed the signal-quality checks. It is saved \
-                         for review, but no correction will be generated.",
-                    );
+                // On a storage failure the error is already visible; do not
+                // replace it with a success toast that hides the missing record.
+                if self.save_measurement_record(&result) {
+                    if self.measurement_usable {
+                        self.ok("Measurement complete. Review it, then generate a correction.");
+                    } else {
+                        self.error(
+                            "Measurement completed but failed the signal-quality checks. It is \
+                             saved for review, but no correction will be generated.",
+                        );
+                    }
                 }
             }
             Err(e) => self.error(format!("Measurement could not be finalised: {e}")),
         }
         self.measure_state = MeasureState::Idle;
+        if !self.auto_active() && !self.spatial_mode {
+            self.restore_console_isolation();
+        }
         self.auto_measurement_finished();
     }
 
-    fn save_measurement_record(&mut self, result: &MeasurementResult) {
+    fn save_measurement_record(&mut self, result: &MeasurementResult) -> bool {
+        self.save_measurement_record_named(result, "Measurement", "")
+    }
+
+    fn save_measurement_record_named(
+        &mut self,
+        result: &MeasurementResult,
+        label: &str,
+        note: &str,
+    ) -> bool {
         let Some(storage) = &self.storage else {
-            return;
+            return true;
         };
-        let mut record = SavedMeasurement::new("Measurement", result.clone());
+        let mut record = SavedMeasurement::new(label, result.clone());
         record.target = Some(self.target.clone());
         record.slot = self.measurement_binding.slot;
         record.destination = self.measurement_binding.destination;
         record.point = self.measurement_binding.point;
         record.geq = self.measurement_geq.clone();
-        if !self.measurement_usable {
-            record.note = "Rejected by signal-quality checks".into();
-        }
+        record.note = if note.is_empty() && !self.measurement_usable {
+            "Rejected by signal-quality checks".into()
+        } else {
+            note.to_string()
+        };
         match storage.save_measurement(&record) {
             Ok(_) => {
                 self.measurement_id = Some(record.id.clone());
                 self.settings.last_measurement_id = Some(record.id.clone());
                 self.measurements.insert(0, record);
                 self.persist_settings();
+                true
             }
-            Err(e) => self.error(format!("Could not save measurement: {e}")),
+            Err(e) => {
+                self.error(format!("Could not save measurement: {e}"));
+                false
+            }
         }
     }
 
-    fn abort_measurement(&mut self, reason: String) {
+    fn start_spatial_set(&mut self) {
+        if self.run_active() {
+            self.error("Stop the current measurement before starting a spatial set.");
+            return;
+        }
+        if !self.manual_measure_ready() {
+            self.error("Finish Setup before starting a spatial set.");
+            return;
+        }
+        if self.input_gain.is_none() {
+            self.error(
+                "Read the reference-mic preamp gain in Setup before starting a spatial set; the \
+                 preamp must stay comparable across positions.",
+            );
+            return;
+        }
+        self.spatial_mode = true;
+        self.spatial_session = None;
+        self.spatial_prepared_context = None;
+        self.measurement = None;
+        self.measurement_usable = false;
+        self.measurement_id = None;
+        self.allow_loopback = false;
+        self.proposal = None;
+        self.proposal_expected = None;
+        self.ok("Spatial set started. Capture at least two positions, then build the average.");
+    }
+
+    fn finish_spatial_position(&mut self, result: MeasurementResult) {
+        // The context is recorded when the worker confirms the measurement
+        // preparation, before the oscillator and RTA cleanup can change the
+        // live fields. Consume it even when this position is rejected.
+        let prepared_context = self.spatial_prepared_context.take();
+        // A failed or rejected attempt must not leave the previous position's
+        // UI text claiming that the latest capture was added.
+        self.measurement = None;
+        self.measurement_id = None;
+        if !result.usable(self.allow_loopback) {
+            self.error(
+                "This position failed the measurement quality checks and was not added to the \
+                 spatial set. Fix the signal and capture the position again.",
+            );
+            return;
+        }
+        let Some(context) = prepared_context else {
+            self.error(
+                "The measurement path was not recorded for this position, so it was not added. \
+                 Read the GEQ, preamp gain and RTA state in Setup, then capture it again.",
+            );
+            return;
+        };
+        if let Some(existing) = self
+            .spatial_session
+            .as_ref()
+            .and_then(|session| session.context.as_ref())
+        {
+            if let Some(reason) = existing.mismatch_other(&context) {
+                self.error(format!(
+                    "This position was not added because {reason}. Finish and discard the set, \
+                     restore the original setup, then start a new set."
+                ));
+                return;
+            }
+        }
+        let Some(session) = self.spatial_session.as_mut() else {
+            self.error("The spatial set was not initialized. Start it again.");
+            return;
+        };
+        if session.capture.len() >= 32 {
+            self.error("A spatial set is limited to 32 positions per speaker or zone.");
+            return;
+        }
+        if session.context.is_none() {
+            session.context = Some(context);
+        }
+        let position = session.capture.len() + 1;
+        session.capture.push(result.clone());
+        let context_summary = session
+            .context
+            .as_ref()
+            .map(SpatialContext::summary)
+            .unwrap_or_default();
+        self.measurement = Some(result.clone());
+        // Do not allow a correction from a partial spatial set. The combined
+        // result becomes the usable measurement only when the operator finishes.
+        self.measurement_usable = false;
+        self.proposal = None;
+        self.proposal_expected = None;
+        let saved = self.save_measurement_record_named(
+            &result,
+            &format!("Spatial position {position}"),
+            &format!(
+                "Multi-position capture; not used until the set is averaged; {context_summary}"
+            ),
+        );
+        if saved {
+            self.ok(format!(
+                "Position {position} added. Move the microphone to the next seat or zone, then \
+                 capture the next position."
+            ));
+        }
+    }
+
+    fn finish_spatial_average(&mut self) {
+        if self.run_active() {
+            self.error("Stop the current measurement before building the spatial average.");
+            return;
+        }
+        // The positions were each checked against the set's recorded context at
+        // capture time. Comparing against live app fields here would fail after
+        // the worker's normal oscillator mute clears the routing, without
+        // changing the stored captures at all.
+        self.spatial_prepared_context = None;
+        let Some(session) = self.spatial_session.take() else {
+            self.error("Capture at least two positions before building the average.");
+            return;
+        };
+        if !session
+            .binding
+            .matches(self.geq_slot, self.destination, self.insert_point)
+        {
+            self.spatial_session = Some(session);
+            self.error(
+                "The selected GEQ slot, destination or insert point changed during the spatial \
+                 set. Finish or discard the set before changing the signal path.",
+            );
+            return;
+        }
+        if session.capture.len() < 2 {
+            self.spatial_session = Some(session);
+            self.error("A spatial average needs at least two positions.");
+            return;
+        }
+        let position_count = session.capture.len();
+        let context_summary = session
+            .context
+            .as_ref()
+            .map(SpatialContext::summary)
+            .unwrap_or_default();
+        match measurement::average_positions(&session.capture.positions, self.allow_loopback) {
+            Ok(result) => {
+                self.measurement_binding = session.binding;
+                self.measurement = Some(result.clone());
+                self.measurement_usable = result.usable(self.allow_loopback);
+                self.proposal = None;
+                self.proposal_expected = None;
+                let saved = self.save_measurement_record_named(
+                    &result,
+                    &format!("Spatial average ({position_count} positions)"),
+                    &format!(
+                        "Power-domain average of {position_count} positions; RMS spatial \
+                         spread {:.2} dB; {context_summary}",
+                        result.quality.spatial_spread_db
+                    ),
+                );
+                self.spatial_mode = false;
+                self.spatial_session = None;
+                self.restore_console_isolation();
+                // The average remains in memory for Review even when saving
+                // failed; the storage error must stay the visible message.
+                if saved {
+                    if self.measurement_usable {
+                        self.ok(format!(
+                            "Spatial average ready: {position_count} positions, RMS spread \
+                             {:.2} dB. Review the correction.",
+                            result.quality.spatial_spread_db
+                        ));
+                    } else {
+                        self.error(
+                            "The spatial average was built, but it failed the quality checks. No \
+                             correction will be generated.",
+                        );
+                    }
+                }
+            }
+            Err(e) => {
+                self.spatial_session = Some(session);
+                self.error(format!("Could not build the spatial average: {e}"));
+            }
+        }
+    }
+
+    fn noise_floor_capturing(&self) -> bool {
+        matches!(
+            self.measure_state,
+            MeasureState::FloorStarting { .. } | MeasureState::FloorCapturing { .. }
+        )
+    }
+
+    /// Start the signal-off floor that precedes every capture. The measurement
+    /// preparation has already repointed the RTA and read the preamp, so the
+    /// floor is captured through exactly the path the measurement will use.
+    fn begin_pre_measurement_floor(&mut self) {
+        let session = NoiseFloorSession::new(
+            self.measurement_config(),
+            self.calibration
+                .as_ref()
+                .map(|calibration| calibration.name.clone()),
+            now_epoch(),
+        );
+        let Ok(session) = session else {
+            // A floor is diagnostic. If it cannot start, measure anyway and
+            // report the missing SNR instead of failing the whole tune.
+            self.noise_floor_note =
+                Some("SNR not measured: the noise floor could not start.".into());
+            self.start_signal_after_floor();
+            return;
+        };
+        self.noise_floor = None;
+        self.noise_floor_note = None;
+        self.ensure_writes();
+        self.wing
+            .send(WingCommand::StopOscillator(self.settings.oscillator_index));
+        self.wing.send(WingCommand::EnableWrites(false));
+        self.osc_started = false;
+        self.measure_state = MeasureState::PreFloorCapturing {
+            session: Box::new(session),
+            started: Instant::now(),
+        };
+        self.ok(format!(
+            "Capturing a {MIN_NOISE_FLOOR_SECONDS:.0} s signal-off noise floor, then starting the \
+             test signal…"
+        ));
+    }
+
+    /// Store the pre-measurement floor and restart the oscillator that the
+    /// measurement preparation started. A failed or clipped floor never blocks
+    /// the tune; it only leaves SNR unreported for this capture.
+    fn finish_pre_measurement_floor(&mut self, session: NoiseFloorSession) {
+        match session.finalize() {
+            Ok(floor) if floor.clipped => {
+                self.noise_floor_note = Some(
+                    "SNR not measured: the signal-off floor clipped at the current preamp.".into(),
+                );
+            }
+            Ok(floor) => match NoiseFloorContext::capture(self) {
+                Some(context) => {
+                    self.noise_floor = Some(StoredNoiseFloor { floor, context });
+                }
+                None => {
+                    self.noise_floor_note =
+                        Some("SNR not measured: the reference-mic preamp gain is unknown.".into());
+                }
+            },
+            Err(e) => {
+                self.noise_floor_note = Some(format!(
+                    "SNR not measured: the floor could not be finalised ({e})."
+                ));
+            }
+        }
+        self.start_signal_after_floor();
+    }
+
+    fn start_signal_after_floor(&mut self) {
+        let index = self.settings.oscillator_index;
+        self.ensure_writes();
+        self.wing.send(WingCommand::StartOscillator(index));
+        self.wing.send(WingCommand::EnableWrites(false));
+        self.osc_started = true;
+        self.measure_state = MeasureState::AwaitingSignal {
+            started: Instant::now(),
+            routed: self.routed_channels.clone(),
+            gain_steps: 0,
+        };
+        self.ok("Noise floor captured. Starting the test signal…");
+    }
+
+    /// Capture a short signal-off snapshot through the measurement path. The
+    /// oscillator must already be muted; the console RTA is repointed only for
+    /// this capture and restored immediately afterwards.
+    fn begin_noise_floor(&mut self) {
+        if self.run_active() {
+            self.error("Stop the current measurement before capturing a noise floor.");
+            return;
+        }
+        if self.spatial_mode || self.spatial_session.is_some() {
+            self.error(
+                "Capture the signal-off noise floor before starting a spatial set. A floor \
+                 captured between positions would leave the earlier positions without SNR.",
+            );
+            return;
+        }
+        if !self.manual_measure_ready() {
+            self.error("Finish Setup before capturing the signal-off noise floor.");
+            return;
+        }
+        if self.osc_started || self.live_other_oscillator().is_some() {
+            self.error(
+                "Mute the console oscillator before capturing the noise floor; the floor must \
+                 be signal-off.",
+            );
+            return;
+        }
+        if !self.wants_rta() && !self.input_ready() {
+            self.error("Start the reference-mic USB capture before capturing the noise floor.");
+            return;
+        }
+        if self.input_gain.is_none() {
+            self.error(
+                "Read the reference-mic preamp gain in Setup before capturing the noise floor; \
+                 the floor must use the same preamp as the measurement.",
+            );
+            return;
+        }
+        self.noise_floor = None;
+        self.noise_floor_note = None;
+        self.floor_rta_before = None;
+        self.measurement_rta = None;
+        if self.wants_rta() {
+            self.ensure_writes();
+            self.wing.send(WingCommand::PrepareNoiseFloor {
+                rta_channel: Some(self.settings.mic_channel),
+                input_channel: self.settings.mic_channel,
+            });
+            self.measure_state = MeasureState::FloorStarting {
+                started: Instant::now(),
+            };
+            self.ok("Preparing a signal-off noise-floor capture…");
+            return;
+        }
+        match NoiseFloorSession::new(
+            self.measurement_config(),
+            self.calibration
+                .as_ref()
+                .map(|calibration| calibration.name.clone()),
+            now_epoch(),
+        ) {
+            Ok(session) => {
+                self.measure_state = MeasureState::FloorCapturing {
+                    session: Box::new(session),
+                    started: Instant::now(),
+                };
+                self.ok(format!(
+                    "Capturing a {MIN_NOISE_FLOOR_SECONDS:.0} s signal-off noise floor…"
+                ));
+            }
+            Err(e) => self.error(format!("Could not start the noise-floor capture: {e}")),
+        }
+    }
+
+    fn noise_floor_prepared(&mut self, result: Result<NoiseFloorPrepared, String>) {
+        if !matches!(self.measure_state, MeasureState::FloorStarting { .. }) {
+            // A late reply must not restart a capture the operator cancelled.
+            // Put the console RTA back unless another operation now owns it.
+            if !self.measure_state.active() && !self.auto_active() && !self.balance_running {
+                if let Ok((Some(previous), _, _)) = result {
+                    self.ensure_writes();
+                    self.wing.send(WingCommand::RestoreRta(previous));
+                    self.wing.send(WingCommand::EnableWrites(false));
+                }
+            }
+            return;
+        }
+        match result {
+            Ok((rta_previous, rta_measurement, input_gain)) => {
+                self.floor_rta_before = rta_previous;
+                self.measurement_rta = rta_measurement;
+                self.input_gain = Some(input_gain);
+                match NoiseFloorSession::new(
+                    self.measurement_config(),
+                    self.calibration
+                        .as_ref()
+                        .map(|calibration| calibration.name.clone()),
+                    now_epoch(),
+                ) {
+                    Ok(session) => {
+                        self.measure_state = MeasureState::FloorCapturing {
+                            session: Box::new(session),
+                            started: Instant::now(),
+                        };
+                        self.wing.send(WingCommand::EnableWrites(false));
+                        self.ok(format!(
+                            "Capturing a {MIN_NOISE_FLOOR_SECONDS:.0} s signal-off noise floor…"
+                        ));
+                    }
+                    Err(e) => {
+                        self.measure_state = MeasureState::Idle;
+                        self.restore_noise_floor_rta();
+                        self.wing.send(WingCommand::EnableWrites(false));
+                        self.error(format!("Could not start the noise-floor capture: {e}"));
+                    }
+                }
+            }
+            Err(e) => {
+                self.measure_state = MeasureState::Idle;
+                self.floor_rta_before = None;
+                self.wing.send(WingCommand::EnableWrites(false));
+                self.error(format!(
+                    "The noise-floor capture could not be prepared: {e}"
+                ));
+            }
+        }
+    }
+
+    fn finish_noise_floor(&mut self, session: NoiseFloorSession) {
         self.measure_state = MeasureState::Idle;
+        let floor = match session.finalize() {
+            Ok(floor) => floor,
+            Err(e) => {
+                self.restore_noise_floor_rta();
+                self.error(format!(
+                    "The noise-floor capture could not be finalised: {e}"
+                ));
+                return;
+            }
+        };
+        self.restore_noise_floor_rta();
+        if floor.clipped {
+            self.error(
+                "The noise floor clipped. Lower the reference-mic preamp and capture the floor \
+                 again; a clipped floor would overstate the signal-to-noise ratio.",
+            );
+            return;
+        }
+        let Some(context) = NoiseFloorContext::capture(self) else {
+            self.error(
+                "The noise floor was captured, but the reference-mic preamp gain is unknown, so \
+                 it cannot be compared with a measurement.",
+            );
+            return;
+        };
+        let level = floor.level_dbfs;
+        let duration = floor.duration_s;
+        self.noise_floor = Some(StoredNoiseFloor { floor, context });
+        self.ok(format!(
+            "Signal-off noise floor captured: {level:.1} dBFS over {duration:.1} s. Measurements \
+             with the same path and preamp will show worst-band and median SNR."
+        ));
+    }
+
+    fn restore_noise_floor_rta(&mut self) {
+        let Some(config) = self.floor_rta_before.take() else {
+            return;
+        };
+        self.ensure_writes();
+        self.wing.send(WingCommand::RestoreRta(config));
+        self.wing.send(WingCommand::EnableWrites(false));
+    }
+
+    /// Attach the SNR summary to a finalized measurement when a comparable
+    /// floor exists. A stale floor is never silently reused: the reason is kept for
+    /// the Measure tab instead of overwriting a status toast.
+    fn apply_noise_floor(&mut self, result: &mut MeasurementResult) {
+        self.noise_floor_note = None;
+        let Some(stored) = self.noise_floor.clone() else {
+            return;
+        };
+        let Some(context) = NoiseFloorContext::capture(self) else {
+            self.noise_floor_note =
+                Some("SNR not measured: the reference-mic preamp gain is unknown.".into());
+            return;
+        };
+        if let Some(reason) = stored.context.mismatch(&context) {
+            self.noise_floor_note = Some(format!(
+                "SNR not measured: the saved noise floor is from a different setup because \
+                 {reason}. Capture a new signal-off floor for this path."
+            ));
+            return;
+        }
+        if let Err(e) = measurement::apply_signal_to_noise(result, &stored.floor) {
+            self.noise_floor_note = Some(format!(
+                "SNR not measured: the saved noise floor could not be compared ({e})."
+            ));
+        }
+    }
+
+    fn remove_last_spatial_position(&mut self) {
+        if self.measure_state.active() {
+            self.error("Stop the current capture before removing a position.");
+            return;
+        }
+        let Some(session) = self.spatial_session.as_mut() else {
+            return;
+        };
+        if session.capture.remove_last().is_none() {
+            return;
+        }
+        self.spatial_prepared_context = None;
+        if session.capture.is_empty() {
+            // The next position establishes a fresh preamp/GEQ context.
+            session.context = None;
+        }
+        self.measurement = session.capture.positions.last().cloned();
+        self.measurement_usable = false;
+        self.measurement_id = None;
+        self.proposal = None;
+        self.proposal_expected = None;
+        self.ok("Last spatial position removed. It remains in History as a saved capture.");
+    }
+
+    fn discard_spatial_set(&mut self) {
+        self.restore_console_isolation();
+        self.spatial_mode = false;
+        self.spatial_session = None;
+        self.spatial_prepared_context = None;
+        self.measurement = None;
+        self.measurement_usable = false;
+        self.measurement_id = None;
+        self.proposal = None;
+        self.proposal_expected = None;
+        self.ok("Spatial set discarded. No correction was generated.");
+    }
+
+    fn abort_measurement(&mut self, reason: String) {
+        let floor = self.noise_floor_capturing();
+        self.spatial_prepared_context = None;
+        self.measure_state = MeasureState::Idle;
+        if floor {
+            self.restore_noise_floor_rta();
+            self.wing.send(WingCommand::EnableWrites(false));
+            self.error(reason);
+            return;
+        }
+        if self.spatial_mode {
+            self.measurement = None;
+            self.measurement_id = None;
+            self.measurement_usable = false;
+        }
         self.restore_measurement_gain();
         let index = self.settings.oscillator_index;
         self.wing.send(WingCommand::StopOscillator(index));
         self.wing.send(WingCommand::EnableWrites(false));
         self.restore_rta_after_measurement();
+        self.restore_console_isolation();
         if self
             .auto_run
             .as_ref()
@@ -1334,10 +2529,11 @@ impl AutoEqApp {
                 self.geq_slots.clear();
                 self.geq_current = None;
                 self.destination_verified = None;
-                self.solo_side = None;
-                self.solo_pending = false;
                 self.clear_pair_match();
                 self.balance_result = None;
+                self.spatial_mode = false;
+                self.spatial_session = None;
+                self.spatial_prepared_context = None;
                 self.rta_frame = None;
                 self.rta_last_seen = None;
                 self.rta_error = None;
@@ -1355,7 +2551,8 @@ impl AutoEqApp {
                 let interrupted_rta = self
                     .rta_config_before
                     .take()
-                    .or_else(|| self.center_rta_before.take());
+                    .or_else(|| self.center_rta_before.take())
+                    .or_else(|| self.floor_rta_before.take());
                 let interrupted_gain = self
                     .center_gain_before
                     .take()
@@ -1390,16 +2587,18 @@ impl AutoEqApp {
                 self.geq_slots.clear();
                 self.geq_current = None;
                 self.destination_verified = None;
-                self.solo_side = None;
-                self.solo_pending = false;
                 self.clear_pair_match();
                 self.balance_result = None;
+                self.spatial_mode = false;
+                self.spatial_session = None;
+                self.spatial_prepared_context = None;
                 self.balance_running = false;
                 self.auto_restore = None;
                 self.auto_restore_deadline = None;
                 self.measure_state = MeasureState::Idle;
                 self.osc_started = false;
                 self.measurement_gain_pending = false;
+                self.measurement_rta = None;
                 self.rta_frame = None;
                 self.rta_last_seen = None;
                 self.rta_error = None;
@@ -1582,13 +2781,14 @@ impl AutoEqApp {
                 }
             }
             WingEvent::RtaConfig(result) => {
-                if let Ok(config) = result {
+                // Compare against the configuration the worker verified for this
+                // measurement, not a freshly constructed expectation. A drift
+                // in any field means the captured frames came from a different
+                // measurement path.
+                let expected = self.measurement_rta.clone();
+                if let (Ok(config), Some(expected)) = (result, expected) {
                     if (self.measure_state.active() || self.auto_active())
-                        && self.rta_config_before.is_some()
-                        && !rta_measurement_config_matches(
-                            &config,
-                            self.settings.mic_channel as i32,
-                        )
+                        && !rta_configs_match(&config, &expected)
                     {
                         self.abort_measurement(
                             "The WING RTA configuration changed during the measurement \
@@ -1801,25 +3001,12 @@ impl AutoEqApp {
                     }
                 }
             }
-            WingEvent::SoloSide(result) => {
-                self.solo_pending = false;
-                self.wing.send(WingCommand::EnableWrites(false));
-                match result {
-                    Ok(side) => {
-                        self.solo_side = side;
-                        match side {
-                            Some(side) => self.ok(format!(
-                                "{} speaker soloed. Tune this side, then choose Both before the \
-                                 center check.",
-                                side.label()
-                            )),
-                            None => self.ok("Speaker solo ended; the original pans were restored."),
-                        }
-                    }
-                    Err(e) => {
-                        self.solo_side = None;
-                        self.error(format!("Speaker solo failed: {e}"));
-                    }
+            WingEvent::IsolationRestored(result) => {
+                if let Err(e) = result {
+                    self.error(format!(
+                        "Could not restore the console channel mutes: {e}. Check the WING \
+                         input and output mutes before the next service."
+                    ));
                 }
             }
             WingEvent::MainBalance(result) => match result {
@@ -1838,6 +3025,7 @@ impl AutoEqApp {
                 oscillator,
                 routed_channels,
                 rta_previous,
+                rta_measurement,
                 input_gain,
             } => {
                 if !matches!(self.measure_state, MeasureState::Starting) {
@@ -1858,21 +3046,24 @@ impl AutoEqApp {
                 self.osc_started = true;
                 self.oscillator = Some(oscillator);
                 self.rta_config_before = rta_previous;
-                self.measurement_gain_before = input_gain;
-                if let Some(gain) = input_gain {
-                    self.input_gain = Some(gain);
-                }
+                self.measurement_rta = rta_measurement;
+                self.measurement_gain_before = Some(input_gain);
+                self.input_gain = Some(input_gain);
                 self.late_prepare_restore = None;
-                self.measure_state = MeasureState::AwaitingSignal {
-                    started: Instant::now(),
-                    routed: self.routed_channels.clone(),
-                    gain_steps: 0,
+                let prepared = if self.spatial_mode {
+                    SpatialContext::capture(self)
+                } else {
+                    None
                 };
-                self.ok("Oscillator running. Waiting for a stable signal…");
+                self.spatial_prepared_context = prepared;
+                // Every capture now starts with a signal-off floor through the
+                // same input, preamp and RTA path, then restarts the test noise.
+                self.begin_pre_measurement_floor();
                 // The measurement itself is read-only; close the write window
                 // again until an apply is separately confirmed.
                 self.wing.send(WingCommand::EnableWrites(false));
             }
+            WingEvent::NoiseFloorPrepared { result } => self.noise_floor_prepared(result),
             WingEvent::GeqApplied { kind, receipt } => {
                 self.awaiting_apply = false;
                 self.apply_started = None;
@@ -1944,6 +3135,13 @@ impl AutoEqApp {
                 self.scanning = false;
                 if matches!(self.measure_state, MeasureState::Starting) {
                     self.measure_state = MeasureState::Idle;
+                    self.spatial_prepared_context = None;
+                    self.measurement_rta = None;
+                    // begin_measurement opened the write gate before asking
+                    // the worker to prepare. A failed preparation sends this
+                    // error instead of a prepared event, and no later event
+                    // would close the gate.
+                    self.wing.send(WingCommand::EnableWrites(false));
                 }
                 self.error(message);
             }
@@ -1968,14 +3166,6 @@ impl AutoEqApp {
 
     fn selected_insert<'a>(&self, info: &'a StripInfo) -> &'a InsertInfo {
         insert_at(info, self.insert_point)
-    }
-
-    pub(crate) fn eq_slot_label(&self) -> String {
-        match self.geq_slot {
-            Some(PIA_SLOT) => "PIA 560".into(),
-            Some(slot) => format!("FX{slot}"),
-            None => "Not selected".into(),
-        }
     }
 
     pub(crate) fn correction_band_count(&self) -> usize {
@@ -2115,6 +3305,8 @@ impl AutoEqApp {
         self.measurement_geq = None;
         self.measurement_binding = MeasurementBinding::default();
         self.measurement_id = None;
+        self.spatial_mode = false;
+        self.spatial_session = None;
         self.awaiting_apply = false;
         self.balance_result = None;
     }
@@ -2154,7 +3346,7 @@ impl AutoEqApp {
     }
 
     fn set_stereo_pair(&mut self, enabled: bool) {
-        if self.run_active() || self.solo_pending {
+        if self.run_active() {
             self.error("Stop the current action before changing the speaker layout.");
             return;
         }
@@ -2181,29 +3373,25 @@ impl AutoEqApp {
             let profile = self.sanitize_speaker_profile(self.settings.left_speaker.clone());
             self.settings.left_speaker = profile.clone();
             self.apply_speaker_profile(profile);
-            self.ok("Stereo L/R mode on. Isolate the left speaker first (solo or mute the right).");
+            self.ok("Stereo L/R mode on. The app mutes the other channels and outputs for each capture.");
         } else {
             self.save_active_speaker_profile();
             self.settings.stereo_pair = false;
             self.clear_pair_match();
             self.balance_result = None;
             self.persist_settings();
-            if self.solo_side.is_some() || self.solo_pending {
-                self.request_solo(None);
-            }
             self.ok("Stereo L/R mode off. The active target stays selected.");
         }
     }
 
     fn switch_pair_side(&mut self, side: PairSide) {
-        if self.run_active() || self.solo_pending {
+        if self.run_active() {
             self.error("Stop the current action before switching speakers.");
             return;
         }
         if !self.settings.stereo_pair || side == self.settings.pair_side {
             return;
         }
-        let previous = self.settings.pair_side;
         self.save_active_speaker_profile();
         self.settings.pair_side = side;
         let profile = self.sanitize_speaker_profile(self.speaker_profile(side));
@@ -2213,42 +3401,6 @@ impl AutoEqApp {
             "{} speaker selected. Read its GEQ before tuning.",
             side.label()
         ));
-        if self.solo_side == Some(previous) {
-            // The operator was already listening to one side; follow the side
-            // switch so the next tune cannot measure the wrong loudspeaker.
-            self.request_solo(Some(side));
-        }
-    }
-
-    fn request_solo(&mut self, side: Option<PairSide>) {
-        if self.run_active() {
-            self.error("Stop the current action before changing the speaker solo.");
-            return;
-        }
-        if self.identity.is_none() {
-            self.error("Connect the WING before soloing a speaker side.");
-            return;
-        }
-        if self.solo_pending {
-            return;
-        }
-        if side == self.solo_side {
-            return;
-        }
-        if side.is_some() && self.routed_channels.is_empty() {
-            self.error(
-                "Check the WING oscillator routing in Setup first; solo needs to know which \
-                 channels feed the PA.",
-            );
-            return;
-        }
-        self.ensure_writes();
-        self.solo_pending = true;
-        self.wing.send(WingCommand::SoloSide(side));
-        self.ok(match side {
-            Some(side) => format!("Steering the test noise to the {} speaker…", side.label()),
-            None => "Restoring the original speaker pans…".into(),
-        });
     }
 
     fn pair_bindings(&self) -> Result<(SideBinding, SideBinding), String> {
@@ -2316,10 +3468,6 @@ impl AutoEqApp {
     fn begin_pair_trim(&mut self, plan: PairTrimPlan) {
         if self.run_active() || self.awaiting_apply {
             self.error("Stop the current action before writing a level trim.");
-            return;
-        }
-        if self.solo_side.is_some() || self.solo_pending {
-            self.error("Choose Both speakers before writing a center-match trim.");
             return;
         }
         if let Some(measured) = &self.balance_result {
@@ -2559,11 +3707,34 @@ impl AutoEqApp {
         // Bind the measurement to one slot/destination/insert context. The UI
         // may change selections while audio is being captured, but the result
         // must never be applied to a different signal path.
-        self.measurement_binding = MeasurementBinding::new(slot, dest, self.insert_point);
+        let binding = MeasurementBinding::new(slot, dest, self.insert_point);
+        if self.spatial_mode {
+            if let Some(session) = &self.spatial_session {
+                if session.binding != binding {
+                    self.error(
+                        "The GEQ slot, destination or insert point changed during the spatial \
+                         set. Finish or discard it before changing the signal path.",
+                    );
+                    return;
+                }
+            } else {
+                self.spatial_session = Some(SpatialSession {
+                    capture: SpatialCapture::new(),
+                    binding,
+                    context: None,
+                });
+            }
+        }
+        self.measurement_binding = binding;
         self.measurement_geq = Some(expected.clone());
         // Loopback protection is always on for a new measurement. The review
         // override is intentionally per-measurement, never persisted.
         self.allow_loopback = false;
+        // Clear the previous verification only once this measurement is
+        // actually being prepared. A refused start must not wipe the context of
+        // an open spatial set.
+        self.measurement_rta = None;
+        self.spatial_prepared_context = None;
         self.ensure_writes();
         self.wing.send(WingCommand::PrepareMeasurement {
             slot,
@@ -2602,6 +3773,30 @@ impl AutoEqApp {
                 Some(
                     "Audio capture stalled during the measurement. The measurement was \
                       discarded and the oscillator was muted.",
+                )
+            }
+            MeasureState::FloorStarting { started }
+                if started.elapsed() >= Duration::from_secs(12) =>
+            {
+                Some(
+                    "The console did not confirm the noise-floor preparation. The capture was \
+                     cancelled without changing the test signal.",
+                )
+            }
+            MeasureState::FloorCapturing { started, .. }
+                if started.elapsed() >= Duration::from_secs(30) =>
+            {
+                Some(
+                    "The signal-off noise-floor capture stalled. Check the input stream and \
+                     capture the floor again.",
+                )
+            }
+            MeasureState::PreFloorCapturing { started, .. }
+                if started.elapsed() >= Duration::from_secs(15) =>
+            {
+                Some(
+                    "The noise floor before the measurement did not finish. The measurement was \
+                     cancelled and the console is being restored.",
                 )
             }
             _ => None,
@@ -2662,6 +3857,7 @@ impl AutoEqApp {
             return;
         };
         self.auto_restore_deadline = None;
+        self.measurement_rta = None;
         let phase = self.auto_run.as_ref().map(|run| run.phase);
         if restore.failures.is_empty() {
             if let Some(run) = self.auto_run.as_mut() {
@@ -2696,11 +3892,19 @@ impl AutoEqApp {
         {
             self.stop_auto_tune();
         }
+        if self.noise_floor_capturing() {
+            self.measure_state = MeasureState::Idle;
+            self.restore_noise_floor_rta();
+            self.wing.send(WingCommand::EnableWrites(false));
+            self.ok("Noise-floor capture stopped.");
+            return;
+        }
         self.restore_measurement_gain();
         let index = self.settings.oscillator_index;
         self.wing.send(WingCommand::StopOscillator(index));
         self.wing.send(WingCommand::EnableWrites(false));
         self.restore_rta_after_measurement();
+        self.restore_console_isolation();
         let state = std::mem::replace(&mut self.measure_state, MeasureState::Idle);
         if let MeasureState::Capturing { session, .. } = state {
             if session.progress().elapsed_s >= 1.0 {
@@ -2734,10 +3938,6 @@ impl AutoEqApp {
             || self.center_match.pending_trim.is_some()
         {
             self.error("Finish or stop the current action before checking balance.");
-            return;
-        }
-        if self.solo_pending {
-            self.error("Wait for the speaker solo to finish, then run the center check.");
             return;
         }
         if self.routed_channels.is_empty() {
@@ -2799,12 +3999,6 @@ impl AutoEqApp {
         self.balance_running = true;
         self.wing.reset_blocking();
         self.ensure_writes();
-        // The center check owns the pans. Release a latched speaker solo in
-        // the same command stream before the left/right sweep starts.
-        if self.solo_side.is_some() {
-            self.wing.send(WingCommand::SoloSide(None));
-            self.solo_side = None;
-        }
         self.wing.send(WingCommand::RunBalance {
             channels: self.routed_channels.clone(),
             oscillator: self.oscillator_config(),
@@ -3077,7 +4271,69 @@ impl AutoEqApp {
         self.ok("Restoring the saved GEQ and verifying it…");
     }
 
-    fn measurement_identity_confirmed(&self) -> bool {
+    /// Everything that blocks a measurement, in the order the guided path
+    /// asks for it. The setup footer and the auto card read this same list, so
+    /// the checklist can no longer go green while the tune button stays off.
+    pub(crate) fn measurement_blockers(&self) -> Vec<&'static str> {
+        let mut blockers = Vec::new();
+        if self.identity.is_none() {
+            blockers.push("Connect the console.");
+        }
+        if !self.input_ready() {
+            blockers.push("Wait until the mic is hearing the room.");
+        }
+        if !self.measurement_identity_confirmed() {
+            blockers.push("Tick the powered-mic check in Setup.");
+        }
+        if self.destination.is_none() {
+            blockers.push("Choose the speakers in Setup.");
+        }
+        if self.geq_slot.is_none() {
+            blockers.push("Choose the EQ in Setup.");
+        }
+        if self.geq_current.is_none() {
+            blockers.push("Read the EQ in Setup.");
+        }
+        if self.destination.is_some()
+            && self.geq_slot.is_some()
+            && self.geq_current.is_some()
+            && !self.target_insert_matches()
+        {
+            blockers.push("Fix the EQ insert mismatch in Setup.");
+        }
+        if self.target.validate().is_err() {
+            blockers.push("Fix the target curve.");
+        }
+        if self.live_other_oscillator().is_some() {
+            blockers.push("Mute the console's test tone.");
+        }
+        if self.measure_state.active() {
+            blockers.push("Stop the current capture first.");
+        }
+        if self.balance_running {
+            blockers.push("Finish the left/right balance run first.");
+        }
+        if self.awaiting_apply {
+            blockers.push("Wait for the current apply to finish.");
+        }
+        if self.spatial_mode {
+            blockers.push("Finish the multi-position measurement first.");
+        }
+        if self.auto_restore.is_some() {
+            blockers.push("Wait for the EQ restore to finish.");
+        }
+        if self
+            .auto_run
+            .as_ref()
+            .map(|r| r.phase.running())
+            .unwrap_or(false)
+        {
+            blockers.push("Wait for the current tune to finish.");
+        }
+        blockers
+    }
+
+    pub(crate) fn measurement_identity_confirmed(&self) -> bool {
         if self.wants_rta() {
             self.settings.mic_preflight_confirmed
         } else {
@@ -3116,7 +4372,8 @@ impl AutoEqApp {
         let rta = self
             .rta_config_before
             .clone()
-            .or_else(|| self.center_rta_before.clone());
+            .or_else(|| self.center_rta_before.clone())
+            .or_else(|| self.floor_rta_before.clone());
         let gain = self
             .center_gain_before
             .or(self.measurement_gain_before)
@@ -3250,7 +4507,7 @@ impl AutoEqApp {
     /// The GEQ must be the effect currently inserted at the selected target
     /// and insert point. The worker verifies this again before writing, but
     /// gating here keeps the UI from arming a tune it knows cannot work.
-    fn target_insert_matches(&self) -> bool {
+    pub(crate) fn target_insert_matches(&self) -> bool {
         let (Some(slot), Some(dest)) = (self.geq_slot, self.destination) else {
             return false;
         };
@@ -3266,6 +4523,15 @@ impl AutoEqApp {
             return false;
         };
         insert_matches_geq(info, self.insert_point, slot)
+    }
+
+    fn spatial_gain_locked(&self) -> bool {
+        self.spatial_mode
+            && self
+                .spatial_session
+                .as_ref()
+                .and_then(|session| session.context.as_ref())
+                .is_some()
     }
 
     fn manual_measure_ready(&self) -> bool {
@@ -3584,7 +4850,7 @@ impl eframe::App for AutoEqApp {
         if self.identity.is_some()
             && self.wants_rta()
             && (self.measure_state.active() || self.auto_active())
-            && self.rta_config_before.is_some()
+            && self.measurement_rta.is_some()
             && self.last_rta_config_check.elapsed() >= Duration::from_secs(3)
         {
             self.last_rta_config_check = Instant::now();
@@ -3627,7 +4893,7 @@ impl eframe::App for AutoEqApp {
                     .show(ui, |ui| self.status_bar(ui));
                 egui::Panel::left("app_nav")
                     .resizable(false)
-                    .exact_size(208.0)
+                    .exact_size(228.0)
                     .frame(
                         egui::Frame::new()
                             .fill(PANEL)
@@ -3638,14 +4904,37 @@ impl eframe::App for AutoEqApp {
                     .frame(
                         egui::Frame::new()
                             .fill(BG)
-                            .inner_margin(egui::Margin::symmetric(24, 18)),
+                            .inner_margin(egui::Margin::symmetric(28, 22)),
                     )
                     .show(ui, |ui| {
+                        // Setup is a wizard: its Back/Continue row is pinned so
+                        // a long step can never hide the way forward.
+                        if self.tab == Tab::Setup {
+                            egui::Panel::bottom("setup_footer")
+                                .exact_size(62.0)
+                                .frame(
+                                    egui::Frame::new()
+                                        .fill(BG)
+                                        .inner_margin(egui::Margin::symmetric(0, 10)),
+                                )
+                                .show(ui, |ui| {
+                                    ui.separator();
+                                    let available = ui.available_width();
+                                    let content_width = available.min(1040.0);
+                                    ui.horizontal_top(|ui| {
+                                        ui.add_space((available - content_width) * 0.5);
+                                        ui.vertical(|ui| {
+                                            ui.set_width(content_width);
+                                            self.setup_footer(ui);
+                                        });
+                                    });
+                                });
+                        }
                         egui::ScrollArea::vertical()
                             .auto_shrink([false, false])
                             .show(ui, |ui| {
                                 let available = ui.available_width();
-                                let content_width = available.min(1080.0);
+                                let content_width = available.min(1040.0);
                                 ui.horizontal_top(|ui| {
                                     ui.add_space((available - content_width) * 0.5);
                                     ui.vertical(|ui| {
@@ -3742,12 +5031,28 @@ fn now_epoch() -> u64 {
 /// The measurement contract the controller writes and verifies before a
 /// network capture. Drift in any of these fields changes what the RTA is
 /// actually measuring, even if the source channel is still correct.
+#[cfg(test)]
 fn rta_measurement_config_matches(config: &RtaConfig, source: i32) -> bool {
-    config.source == source
-        && config.tap.eq_ignore_ascii_case("IN")
-        && config.detector.eq_ignore_ascii_case("AVG")
-        && config.auto_gain == 0
-        && config.decay.eq_ignore_ascii_case("SLOW")
+    rta_configs_match(
+        config,
+        &RtaConfig {
+            source,
+            tap: "IN".into(),
+            detector: "AVG".into(),
+            auto_gain: 0,
+            decay: "SLOW".into(),
+        },
+    )
+}
+
+/// Compare the fields that change what the RTA is measuring. Strings are
+/// case-insensitive because the console may normalise their spelling.
+fn rta_configs_match(actual: &RtaConfig, expected: &RtaConfig) -> bool {
+    actual.source == expected.source
+        && actual.tap.eq_ignore_ascii_case(&expected.tap)
+        && actual.detector.eq_ignore_ascii_case(&expected.detector)
+        && actual.auto_gain == expected.auto_gain
+        && actual.decay.eq_ignore_ascii_case(&expected.decay)
 }
 
 /// Provisional WING input-meter clipping ceiling. The WING protocol profile
@@ -3855,6 +5160,85 @@ fn insert_matches_geq(info: &StripInfo, point: InsertPoint, slot: u8) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn probe_argument_parser_takes_the_value_after_the_flag() {
+        let args = vec![
+            "wing-autoeq".to_string(),
+            "--channel".to_string(),
+            "7".to_string(),
+        ];
+        assert_eq!(argument_value(&args, "--channel").as_deref(), Some("7"));
+        assert_eq!(argument_value(&args, "--seconds"), None);
+    }
+
+    fn measurement_rta() -> RtaConfig {
+        RtaConfig {
+            source: 1,
+            tap: "IN".into(),
+            detector: "AVG".into(),
+            auto_gain: 0,
+            decay: "SLOW".into(),
+        }
+    }
+
+    fn spatial_context() -> SpatialContext {
+        SpatialContext {
+            path: InputPathContext {
+                source: MeasurementSource::WingNetwork,
+                mic_channel: 1,
+                usb_input_channel: 0,
+                audio_device: None,
+                preamp_gain_db: 12.0,
+                config: MeasurementConfig::default(),
+                calibration: None,
+                rta: Some(measurement_rta()),
+            },
+            routed_channels: vec![1, 2],
+            oscillator_index: 0,
+            oscillator_mode: "Pink".into(),
+            oscillator_level_db: -18.0,
+            geq: GeqState::default(),
+        }
+    }
+
+    #[test]
+    fn spatial_context_rejects_incomparable_positions() {
+        let context = spatial_context();
+        assert_eq!(context.mismatch_other(&context), None);
+
+        let mut preamp = context.clone();
+        preamp.path.preamp_gain_db += 3.0;
+        assert!(context.mismatch_other(&preamp).is_some());
+
+        let mut channel = context.clone();
+        channel.path.mic_channel = 2;
+        assert!(context.mismatch_other(&channel).is_some());
+
+        let mut usb = context.clone();
+        usb.path.usb_input_channel = 1;
+        assert!(context.mismatch_other(&usb).is_some());
+
+        let mut routing = context.clone();
+        routing.routed_channels = vec![3, 4];
+        assert!(context.mismatch_other(&routing).is_some());
+
+        let mut smoothing = context.clone();
+        smoothing.path.config.smoothing_octaves = 0.5;
+        assert!(context.mismatch_other(&smoothing).is_some());
+
+        let mut geq = context.clone();
+        geq.geq.gains_db[0] += 1.0;
+        assert!(context.mismatch_other(&geq).is_some());
+
+        let mut calibration = context.clone();
+        calibration.path.calibration = Some("mic.csv|1000.000000:0.000000".into());
+        assert!(context.mismatch_other(&calibration).is_some());
+
+        let mut rta = context.clone();
+        rta.path.rta.as_mut().unwrap().detector = "PEAK".into();
+        assert!(context.mismatch_other(&rta).is_some());
+    }
 
     #[test]
     fn manual_measurement_gain_steps_stop_at_the_preamp_limit() {
@@ -4131,5 +5515,623 @@ mod tests {
             channel: 1,
         };
         assert!(rta_spectrum_frame(&frame, 1, None).is_none());
+    }
+
+    fn test_app() -> AutoEqApp {
+        test_app_with_wing(WingService::disconnected())
+    }
+
+    fn test_app_with_wing(wing: WingService) -> AutoEqApp {
+        let mut app = AutoEqApp::base(
+            None,
+            AppSettings::default(),
+            false,
+            None,
+            AudioService::disconnected(),
+            wing,
+            egui::Context::default().load_texture(
+                "test-icon",
+                egui::ColorImage::from_rgba_unmultiplied([1, 1], &[0, 0, 0, 0]),
+                egui::TextureOptions::LINEAR,
+            ),
+        );
+        let destination = Destination::new(StripKind::Bus, 1);
+        app.settings.measurement_source = MeasurementSource::UsbAudio;
+        app.settings.averaging_seconds = 1.0;
+        app.settings.audio_device = Some("wing usb audio".into());
+        app.settings.input_channel = 0;
+        app.settings.mic_channel = 1;
+        app.settings.usb_preflight_confirmed = true;
+        app.settings.mic_preflight_confirmed = true;
+        app.devices = vec![device("WING USB Audio", None)];
+        app.audio_status = EngineStatus {
+            running: true,
+            device_name: "WING USB Audio".into(),
+            sample_rate: 48_000,
+            channels: 2,
+            channel: 0,
+            error: None,
+        };
+        app.identity = Some(ConsoleIdentity {
+            host: "192.0.2.10".into(),
+            name: "WING TEST".into(),
+            firmware: "3.0".into(),
+            serial: "TEST-1".into(),
+            model: None,
+        });
+        app.destination = Some(destination);
+        app.geq_slot = Some(2);
+        app.geq_current = Some(GeqState::default());
+        app.inventory = vec![StripInfo {
+            destination,
+            name: "Main PA".into(),
+            pre: InsertInfo::default(),
+            post: InsertInfo {
+                fx: Some(2),
+                on: true,
+                mode: None,
+            },
+        }];
+        app.input_gain = Some(0.0);
+        app.rta_channel_applied = app.settings.mic_channel;
+        app
+    }
+
+    fn test_frame(level_db: f64, seq: u64) -> SpectrumFrame {
+        let freqs = hires_frequencies();
+        let db: Vec<f64> = freqs
+            .iter()
+            .map(|f| {
+                if *f < 100.0 {
+                    level_db - 12.0
+                } else if *f < 1_000.0 {
+                    level_db - 3.0
+                } else {
+                    level_db
+                }
+            })
+            .collect();
+        SpectrumFrame {
+            sample_rate: 48_000,
+            fft_size: 16_384,
+            weighting: Weighting::Z,
+            bands_db: [level_db; audio_engine::BAND_COUNT],
+            bands_instant_db: [level_db; audio_engine::BAND_COUNT],
+            peaks_db: None,
+            hires_db: db.clone(),
+            hires_instant_db: db,
+            broadband: [level_db; 4],
+            peak: 0.1,
+            rms: 0.05,
+            clipped: false,
+            bin_hz: Vec::new(),
+            bin_power_db: Vec::new(),
+            seq,
+            stalled: false,
+        }
+    }
+
+    fn test_floor_frame(level_db: f64, seq: u64) -> SpectrumFrame {
+        let mut frame = test_frame(level_db, seq);
+        frame.hires_db = vec![level_db; hires_frequencies().len()];
+        frame.hires_instant_db = frame.hires_db.clone();
+        frame
+    }
+
+    fn measurement_prepared(rta: Option<RtaConfig>) -> WingEvent {
+        WingEvent::MeasurementPrepared {
+            slot: 2,
+            geq: GeqState::default(),
+            oscillator: OscillatorState {
+                index: 1,
+                mode: "PINK".into(),
+                frequency_hz: 1_000.0,
+                level_db: -20.0,
+                muted: false,
+                channel_mode: "MAIN".into(),
+            },
+            routed_channels: vec![1],
+            rta_previous: None,
+            rta_measurement: rta,
+            input_gain: 0.0,
+        }
+    }
+
+    fn muted_oscillator_event() -> WingEvent {
+        WingEvent::Oscillator(Ok(OscillatorState {
+            index: 1,
+            mode: "PINK".into(),
+            frequency_hz: 1_000.0,
+            level_db: -20.0,
+            muted: true,
+            channel_mode: "MAIN".into(),
+        }))
+    }
+
+    /// Simulate the worker's normal post-capture cleanup: the oscillator mute
+    /// clears the live routing but must not invalidate the captured position.
+    fn finish_with_worker_mute(app: &mut AutoEqApp, what: &str) {
+        assert!(!app.measure_state.active(), "the {what} did not finish");
+        app.on_wing_event(muted_oscillator_event());
+        assert!(
+            app.routed_channels.is_empty(),
+            "the worker's mute clears the live oscillator routing"
+        );
+    }
+
+    /// Drive the automatic signal-off floor that now precedes every capture,
+    /// then leave the measurement waiting for the test signal.
+    fn pass_pre_measurement_floor(app: &mut AutoEqApp) {
+        assert!(matches!(
+            app.measure_state,
+            MeasureState::PreFloorCapturing { .. }
+        ));
+        match app.settings.measurement_source {
+            MeasurementSource::UsbAudio => {
+                for seq in 1..=50u64 {
+                    app.on_audio_frame(test_floor_frame(-80.0, seq), 0.05);
+                    if !matches!(app.measure_state, MeasureState::PreFloorCapturing { .. }) {
+                        break;
+                    }
+                }
+            }
+            MeasurementSource::WingNetwork => {
+                app.rta_frame = Some(floor_rta_frame(1));
+                app.rta_last_seen = Some(Instant::now());
+                for seq in 1..=50u64 {
+                    app.on_rta_frame(floor_rta_frame(seq));
+                    if !matches!(app.measure_state, MeasureState::PreFloorCapturing { .. }) {
+                        break;
+                    }
+                }
+            }
+        }
+        assert!(
+            matches!(app.measure_state, MeasureState::AwaitingSignal { .. }),
+            "the capture did not continue after the automatic noise floor"
+        );
+    }
+
+    fn capture_usb_position(app: &mut AutoEqApp) {
+        app.begin_measurement();
+        assert!(matches!(app.measure_state, MeasureState::Starting));
+        app.on_wing_event(measurement_prepared(None));
+        pass_pre_measurement_floor(app);
+        app.last_level_db = -20.0;
+        for seq in 1..=45u64 {
+            app.on_audio_frame(test_frame(-20.0, seq), 0.05);
+            if !app.measure_state.active() {
+                break;
+            }
+        }
+        finish_with_worker_mute(app, "USB position");
+    }
+
+    fn capture_floor(app: &mut AutoEqApp) {
+        app.begin_noise_floor();
+        assert!(matches!(
+            app.measure_state,
+            MeasureState::FloorCapturing { .. }
+        ));
+        for seq in 1..=50u64 {
+            app.on_audio_frame(test_floor_frame(-80.0, seq), 0.05);
+            if !app.measure_state.active() {
+                return;
+            }
+        }
+        panic!("the noise-floor capture did not finish");
+    }
+
+    fn rta_band_frame(seq: u64) -> RtaFrame {
+        RtaFrame {
+            bands_db: (0..120)
+                .map(|i| {
+                    if i < 12 {
+                        -32.0
+                    } else if i < 36 {
+                        -23.0
+                    } else {
+                        -20.0
+                    }
+                })
+                .collect(),
+            input_db: -20.0,
+            seq,
+            channel: 1,
+        }
+    }
+
+    fn capture_rta_position(app: &mut AutoEqApp, rta: RtaConfig) {
+        // begin_measurement requires a live subscription on the selected input.
+        app.rta_last_seen = Some(Instant::now());
+        app.rta_frame = Some(rta_band_frame(1));
+        app.begin_measurement();
+        assert!(matches!(app.measure_state, MeasureState::Starting));
+        app.on_wing_event(measurement_prepared(Some(rta)));
+        pass_pre_measurement_floor(app);
+        let MeasureState::AwaitingSignal { started, .. } = &mut app.measure_state else {
+            panic!("the measurement did not enter AwaitingSignal");
+        };
+        // Skip the real 900 ms detector-settle wait without weakening the path.
+        *started = Instant::now() - Duration::from_secs(2);
+        for seq in 1..=45u64 {
+            app.on_rta_frame(rta_band_frame(seq));
+            if !app.measure_state.active() {
+                break;
+            }
+        }
+        finish_with_worker_mute(app, "RTA position");
+    }
+
+    fn floor_rta_frame(seq: u64) -> RtaFrame {
+        RtaFrame {
+            bands_db: vec![-80.0; 120],
+            input_db: -80.0,
+            seq,
+            channel: 1,
+        }
+    }
+
+    #[test]
+    fn spatial_workflow_captures_partial_positions_and_only_averages_on_request() {
+        let mut app = test_app();
+        capture_floor(&mut app);
+        let stored = app.noise_floor.as_ref().expect("the floor is stored");
+        assert!((stored.floor.level_dbfs + 80.0).abs() < 0.5);
+        assert!(app.noise_floor_note.is_none());
+
+        app.start_spatial_set();
+        assert!(app.spatial_mode);
+        assert!(app.spatial_session.is_none());
+
+        capture_usb_position(&mut app);
+        assert_eq!(app.spatial_session.as_ref().unwrap().capture.len(), 1);
+        assert!(!app.measurement_usable);
+        assert!(app.proposal.is_none());
+        assert!(app
+            .measurement
+            .as_ref()
+            .unwrap()
+            .quality
+            .snr_worst_db
+            .is_some());
+
+        capture_usb_position(&mut app);
+        assert_eq!(app.spatial_session.as_ref().unwrap().capture.len(), 2);
+        assert!(!app.measurement_usable);
+        assert!(
+            app.routed_channels.is_empty(),
+            "the worker mutes and clears routing after each capture"
+        );
+        assert_eq!(
+            app.measure_state_text(),
+            "2 seat(s) recorded — one more and the average is ready"
+        );
+
+        // A partial set must not turn into a correction even if Review is open.
+        app.generate_proposal();
+        assert!(
+            app.proposal.is_none(),
+            "a partial spatial set cannot generate a correction"
+        );
+        let (message, error) = app.toast.clone().expect("the partial set is refused");
+        assert!(error);
+        assert!(message.contains("not reliable"), "{message}");
+        assert_eq!(
+            app.measurement.as_ref().unwrap().quality.position_count,
+            1,
+            "the displayed capture is one position, not the unfinished set"
+        );
+
+        app.remove_last_spatial_position();
+        assert_eq!(app.spatial_session.as_ref().unwrap().capture.len(), 1);
+        assert!(app.measurement_id.is_none());
+        assert!(!app.measurement_usable);
+
+        capture_usb_position(&mut app);
+        app.finish_spatial_average();
+        assert!(!app.spatial_mode);
+        assert!(app.spatial_session.is_none());
+        let averaged = app.measurement.as_ref().expect("the average is displayed");
+        assert!(app.measurement_usable);
+        assert_eq!(averaged.quality.position_count, 2);
+        assert!(averaged.quality.spatial_spread_db >= 0.0);
+        assert!(averaged.quality.snr_worst_db.is_some());
+        assert!(averaged.quality.snr_median_db.is_some());
+        assert!(
+            app.proposal.is_none(),
+            "Review must still generate the correction explicitly"
+        );
+        assert_eq!(app.measurement_binding.slot, Some(2));
+
+        app.generate_proposal();
+        assert!(
+            app.proposal.is_some(),
+            "Review can generate from the averaged measurement"
+        );
+    }
+
+    #[test]
+    fn a_spatial_position_from_a_changed_rta_setup_is_refused() {
+        let mut app = test_app();
+        app.settings.measurement_source = MeasurementSource::WingNetwork;
+        app.rta_frame = Some(rta_band_frame(1));
+        app.rta_last_seen = Some(Instant::now());
+        app.start_spatial_set();
+        assert!(app.spatial_mode);
+        let expected = measurement_rta();
+        capture_rta_position(&mut app, expected.clone());
+        assert_eq!(app.spatial_session.as_ref().unwrap().capture.len(), 1);
+        assert!(!app.measurement_usable);
+
+        let mut changed = expected;
+        changed.decay = "FAST".into();
+        capture_rta_position(&mut app, changed);
+        assert_eq!(
+            app.spatial_session.as_ref().unwrap().capture.len(),
+            1,
+            "the position captured with a different RTA setup must not enter the set"
+        );
+        assert!(app.measurement.is_none());
+        let (message, error) = app.toast.clone().expect("the mismatch is reported");
+        assert!(error);
+        assert!(
+            message.contains("console RTA measurement configuration changed"),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn noise_floor_context_rejects_an_incomparable_path() {
+        let app = test_app();
+        let context = NoiseFloorContext::capture(&app).expect("the path is known");
+        assert_eq!(context.mismatch(&context), None);
+
+        let mut preamp = context.clone();
+        preamp.path.preamp_gain_db += 3.0;
+        assert!(context.mismatch(&preamp).is_some());
+
+        let mut device = context.clone();
+        device.path.audio_device = Some("another device".into());
+        assert!(context.mismatch(&device).is_some());
+
+        let mut calibration = context.clone();
+        calibration.path.calibration = Some("mic.csv|1000.000000:0.000000".into());
+        assert!(context.mismatch(&calibration).is_some());
+
+        let mut rta = context.clone();
+        rta.path.rta = Some(measurement_rta());
+        assert!(context.mismatch(&rta).is_some());
+
+        let mut console = context.clone();
+        console.console.as_mut().unwrap().host = "192.0.2.99".into();
+        assert!(context.mismatch(&console).is_some());
+
+        let mut swapped = context.clone();
+        swapped.console.as_mut().unwrap().serial = "ANOTHER-CONSOLE".into();
+        assert!(
+            context.mismatch(&swapped).is_some(),
+            "the same host with a different console serial must not reuse the floor"
+        );
+    }
+
+    #[test]
+    fn a_refused_start_keeps_the_open_spatial_set_context() {
+        let mut app = test_app();
+        app.settings.measurement_source = MeasurementSource::WingNetwork;
+        app.rta_frame = Some(rta_band_frame(1));
+        app.rta_last_seen = Some(Instant::now());
+        app.start_spatial_set();
+        capture_rta_position(&mut app, measurement_rta());
+        let context = app
+            .spatial_session
+            .as_ref()
+            .and_then(|session| session.context.clone());
+        assert!(context.is_some(), "the first position recorded its context");
+        let verified_rta = app.measurement_rta.clone();
+        assert!(verified_rta.is_some());
+
+        // The live meter subscription goes stale, so the next start is refused
+        // before any prepare command is sent.
+        app.rta_last_seen = None;
+        app.begin_measurement();
+        assert!(!app.measure_state.active());
+        let (message, error) = app.toast.clone().expect("the refusal is reported");
+        assert!(error);
+        assert!(message.contains("prerequisites changed"), "{message}");
+        assert_eq!(
+            app.measurement_rta, verified_rta,
+            "a refused start must not clear the verified RTA config"
+        );
+        assert_eq!(
+            app.spatial_session.as_ref().unwrap().context,
+            context,
+            "a refused start must not clear the open set's context"
+        );
+
+        app.rta_last_seen = Some(Instant::now());
+        capture_rta_position(&mut app, measurement_rta());
+        app.finish_spatial_average();
+        assert!(app.measurement_usable);
+        assert_eq!(app.measurement.as_ref().unwrap().quality.position_count, 2);
+    }
+
+    #[test]
+    fn rta_configuration_drift_during_a_capture_aborts_it() {
+        let mut app = test_app();
+        app.settings.measurement_source = MeasurementSource::WingNetwork;
+        app.rta_frame = Some(rta_band_frame(1));
+        app.rta_last_seen = Some(Instant::now());
+        app.begin_measurement();
+        assert!(matches!(app.measure_state, MeasureState::Starting));
+        app.on_wing_event(measurement_prepared(Some(measurement_rta())));
+        assert!(app.measure_state.active());
+
+        let mut changed = measurement_rta();
+        changed.decay = "FAST".into();
+        app.on_wing_event(WingEvent::RtaConfig(Ok(changed)));
+        assert!(
+            !app.measure_state.active(),
+            "drift in the verified RTA configuration discards the capture"
+        );
+        let (message, error) = app.toast.clone().expect("the drift is reported");
+        assert!(error);
+        assert!(
+            message.contains("configuration changed during the measurement"),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn wing_noise_floor_records_the_verified_rta_configuration() {
+        let (wing, commands) = WingService::recording();
+        let mut app = test_app_with_wing(wing);
+        app.settings.measurement_source = MeasurementSource::WingNetwork;
+        app.rta_frame = Some(rta_band_frame(1));
+        app.rta_last_seen = Some(Instant::now());
+        app.begin_noise_floor();
+        assert!(matches!(
+            app.measure_state,
+            MeasureState::FloorStarting { .. }
+        ));
+        let previous = RtaConfig {
+            source: 7,
+            tap: "MAIN".into(),
+            detector: "SLOW".into(),
+            auto_gain: 0,
+            decay: "FAST".into(),
+        };
+        let verified = measurement_rta();
+        app.on_wing_event(WingEvent::NoiseFloorPrepared {
+            result: Ok((Some(previous.clone()), Some(verified.clone()), 0.0)),
+        });
+        assert!(matches!(
+            app.measure_state,
+            MeasureState::FloorCapturing { .. }
+        ));
+        for seq in 1..=45u64 {
+            app.on_rta_frame(floor_rta_frame(seq));
+            if !app.measure_state.active() {
+                break;
+            }
+        }
+        assert!(!app.measure_state.active(), "the floor did not finish");
+        let stored = app.noise_floor.as_ref().expect("the floor is stored");
+        assert_eq!(
+            stored.context.path.rta,
+            Some(verified),
+            "the floor is tied to the RTA configuration the worker verified"
+        );
+        assert_eq!(stored.context.path.source, MeasurementSource::WingNetwork);
+        assert!(
+            app.floor_rta_before.is_none(),
+            "the previous RTA configuration was restored"
+        );
+        let sent: Vec<_> = commands.try_iter().collect();
+        assert!(sent.len() >= 3);
+        let last_three = &sent[sent.len() - 3..];
+        assert!(matches!(last_three[0], WingCommand::EnableWrites(true)));
+        assert!(matches!(
+            &last_three[1],
+            WingCommand::RestoreRta(config) if config == &previous
+        ));
+        assert!(matches!(last_three[2], WingCommand::EnableWrites(false)));
+    }
+
+    #[test]
+    fn a_noise_floor_is_refused_while_a_spatial_set_is_open() {
+        let mut app = test_app();
+        app.start_spatial_set();
+        assert!(app.spatial_mode);
+        app.begin_noise_floor();
+        assert!(
+            !app.measure_state.active(),
+            "a floor must not start between spatial positions"
+        );
+        assert!(app.noise_floor.is_none());
+        let (message, error) = app.toast.clone().expect("the refusal is reported");
+        assert!(error);
+        assert!(
+            message.contains("before starting a spatial set"),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn a_failed_preparation_closes_the_write_gate() {
+        let (wing, commands) = WingService::recording();
+        let mut app = test_app_with_wing(wing);
+        app.begin_measurement();
+        assert!(matches!(app.measure_state, MeasureState::Starting));
+        app.on_wing_event(WingEvent::Error(
+            "could not read the reference-mic preamp gain: timed out".into(),
+        ));
+        assert!(!app.measure_state.active());
+        let sent: Vec<_> = commands.try_iter().collect();
+        assert!(
+            sent.iter()
+                .any(|command| matches!(command, WingCommand::EnableWrites(false))),
+            "a failed preparation must close the write gate"
+        );
+        let (message, error) = app.toast.clone().expect("the error is reported");
+        assert!(error);
+        assert!(message.contains("preamp gain"), "{message}");
+    }
+
+    #[test]
+    fn a_failed_floor_frame_restores_the_previous_rta() {
+        let (wing, commands) = WingService::recording();
+        let mut app = test_app_with_wing(wing);
+        app.begin_noise_floor();
+        assert!(matches!(
+            app.measure_state,
+            MeasureState::FloorCapturing { .. }
+        ));
+        let previous = RtaConfig {
+            source: 5,
+            tap: "MAIN".into(),
+            detector: "SLOW".into(),
+            auto_gain: 1,
+            decay: "FAST".into(),
+        };
+        app.floor_rta_before = Some(previous.clone());
+        let mut frame = test_floor_frame(-80.0, 1);
+        frame.weighting = Weighting::A;
+        app.on_audio_frame(frame, 0.05);
+        assert!(!app.measure_state.active());
+        assert!(
+            app.floor_rta_before.is_none(),
+            "a failed floor capture must queue the previous RTA restore"
+        );
+        let (message, error) = app.toast.clone().expect("the failure is reported");
+        assert!(error);
+        assert!(message.contains("Noise-floor capture failed"), "{message}");
+        let sent: Vec<_> = commands.try_iter().collect();
+        let labels: Vec<&str> = sent
+            .iter()
+            .map(|command| match command {
+                WingCommand::EnableWrites(true) => "on",
+                WingCommand::EnableWrites(false) => "off",
+                WingCommand::RestoreRta(_) => "restore",
+                WingCommand::StopOscillator(_) => "stop",
+                WingCommand::PrepareNoiseFloor { .. } => "prepare",
+                WingCommand::SetInputGain { .. } => "gain",
+                _ => "other",
+            })
+            .collect();
+        assert!(sent.len() >= 3, "commands: {labels:?}");
+        let last_three = &sent[sent.len() - 3..];
+        assert!(
+            matches!(last_three[0], WingCommand::EnableWrites(true)),
+            "commands: {labels:?}"
+        );
+        assert!(
+            matches!(&last_three[1], WingCommand::RestoreRta(config) if config == &previous),
+            "commands: {labels:?}"
+        );
+        assert!(
+            matches!(last_three[2], WingCommand::EnableWrites(false)),
+            "the restore window must close after the RTA is restored: {labels:?}"
+        );
     }
 }

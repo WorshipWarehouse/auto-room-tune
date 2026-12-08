@@ -136,6 +136,7 @@ impl AutoEqApp {
             && !self.awaiting_apply
             && !self.center_match.awaiting_confirmation
             && self.center_match.pending_trim.is_none()
+            && !self.spatial_mode
             && self.auto_restore.is_none()
             && !self
                 .auto_run
@@ -173,6 +174,7 @@ impl AutoEqApp {
         self.proposal = None;
         self.proposal_expected = None;
         self.measurement_usable = false;
+        self.measurement_rta = None;
         self.ensure_writes();
         self.wing.send(WingCommand::PrepareAuto {
             run_id,
@@ -185,7 +187,7 @@ impl AutoEqApp {
     pub(crate) fn auto_prepared(
         &mut self,
         run_id: u64,
-        result: Result<(RtaConfig, f64, OscillatorState), String>,
+        result: Result<(RtaConfig, RtaConfig, f64, OscillatorState), String>,
     ) {
         let accepted = self
             .auto_run
@@ -201,7 +203,7 @@ impl AutoEqApp {
                 && !self.balance_running
                 && !self.awaiting_apply
             {
-                if let Ok((previous, _, oscillator_previous)) = result {
+                if let Ok((previous, _, _, oscillator_previous)) = result {
                     let index = self.settings.oscillator_index;
                     self.settings.oscillator_mode = oscillator_previous.mode.clone();
                     self.settings.oscillator_level_db = oscillator_previous.level_db;
@@ -218,17 +220,19 @@ impl AutoEqApp {
                     self.wing.send(WingCommand::EnableWrites(false));
                     self.osc_started = false;
                     self.rta_config_before = None;
+                    self.measurement_rta = None;
                 }
             }
             return;
         }
         match result {
-            Ok((previous, gain, oscillator_previous)) => {
+            Ok((previous, measurement, gain, oscillator_previous)) => {
                 if let Some(run) = self.auto_run.as_mut() {
                     run.rta_original = Some(previous.clone());
                     run.prepare_succeeded(gain, oscillator_previous.level_db, oscillator_previous);
                 }
                 self.rta_config_before = Some(previous);
+                self.measurement_rta = Some(measurement);
                 self.input_gain = Some(gain);
                 self.osc_started = true;
                 self.ok(format!(
@@ -711,6 +715,9 @@ impl AutoEqApp {
             self.input_gain = Some(gain_db);
         }
         self.ensure_writes();
+        // Channel mutes applied for the measurement go back in the same
+        // correlated cleanup transaction as the RTA and preamp.
+        self.wing.send(WingCommand::RestoreIsolation);
         self.wing.send(WingCommand::RestoreAutoState {
             token,
             index,
@@ -719,6 +726,7 @@ impl AutoEqApp {
             oscillator,
         });
         self.rta_config_before = None;
+        self.measurement_rta = None;
         self.osc_started = false;
     }
 }

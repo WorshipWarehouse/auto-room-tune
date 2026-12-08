@@ -18,9 +18,9 @@ changes console routing. An automatic run still requires an operator at the
 console: there is no console-side dead-man switch or validated watchdog yet, so
 do not leave a write unattended.
 
-> Screenshots in `docs/screenshots/` predate the tonal-balance remediation and do
-> not show the current USB preflight, recovery card or wording. Regenerate them
-> before using screenshots as release evidence.
+> Screenshots in `docs/screenshots/` predate both the tonal-balance remediation
+> and the WING-inspired gold/graphite re-theme; they still show the earlier teal
+> interface. Regenerate them before using screenshots as release evidence.
 
 > **Project status:** the measurement, automatic-tune, speaker-balance, write and
 > verification paths are implemented and covered by software tests, but this
@@ -57,6 +57,33 @@ do not leave a write unattended.
   network while the app temporarily points the RTA at the reference-mic input.
   Signal level, stability and electrical-loopback checks run before a
   measurement is accepted.
+- **Multi-position spatial average.** For a speaker or coverage zone, capture
+  as many microphone positions as the room needs (three to five is a practical
+  start), then combine them in the power domain. Every position must pass the
+  same quality checks. The result reports the position count and RMS spatial
+  spread so a seat-dependent null is visible, not averaged away silently. A
+  spread above 6 dB RMS raises a review warning but does not silently block a
+  wide room. A partial set cannot generate a correction. The set is bound to the
+  source, input channel, preamp, oscillator setup, measurement configuration,
+  calibration, GEQ state and — on the wireless path — the console RTA
+  configuration the worker wrote and verified. A position from a different path
+  is refused instead of averaged in.
+- **Automatic speaker isolation.** No solo is needed, and none is offered. Before
+  the test noise starts, the app mutes every other input channel, aux, bus,
+  matrix and main on the WING, leaving the reference mic, the oscillator-fed
+  channel(s) and the selected target live. It re-reads every mute it changed and
+  puts them back on completion, Stop, failure, disconnect or quit. Matrix-fed
+  speakers are isolated by muting their outputs, so a console that cannot solo a
+  speaker works the same way.
+- **Signal-off noise floor and worst-band/median SNR.** Every capture starts with
+  a two-second signal-off floor through the same input, preamp, calibration and
+  console RTA path, then restarts the test noise and continues without an extra
+  click. Each measurement, and the spatial average, then stores the worst-band
+  and median SNR and warns when the worst band is low; a very low worst band
+  blocks a correction. A separate **Capture noise floor** button remains for
+  inspecting the room before tuning. Without a floor the UI reports “not
+  measured” rather than inventing a value. The warning and block thresholds are
+  provisional until they are checked against a real room.
 - **Reviewable corrections.** Measured, target and predicted responses are
   plotted together, with a 31-band correction strip and warnings. Only bands
   that actually change are written; every band and the output trim are read back
@@ -84,11 +111,17 @@ do not leave a write unattended.
 ## What this measures — and what it does not
 
 This is a **magnitude-response tonal-balance assistant**. It measures the
-one-twelfth-octave magnitude response at one microphone position, compares it
-with a target, and proposes a conservative GEQ/PIA correction.
+one-twelfth-octave magnitude response at one microphone position, or averages a
+deliberate multi-position set, compares the result with a target, and proposes a
+conservative GEQ/PIA correction.
 
-It does **not** measure phase, impulse response, coherence, propagation delay,
-polarity, crossover alignment or a full spatial average. It is not a complete
+The spatial average is a power average of accepted positions with an RMS spread
+indicator. It is not a phase-aligned spatial average and does not measure phase,
+impulse response, coherence, propagation delay, polarity or crossover alignment.
+The optional SNR check compares a measurement with a signal-off floor captured
+through the same path; it is a per-band confidence indicator, not a calibrated
+SPL or noise measurement, and its thresholds are provisional.
+It is not a complete
 room-correction or system-alignment tool, and a flatter magnitude curve is not
 proof of a better-sounding room. Those capabilities require a dual-channel
 transfer-function engine and independent acoustic validation.
@@ -113,7 +146,9 @@ WING AutoEQ ──▶ 31-band GEQ or PIA 560 · mic preamp gain · channel pans 
    input is outside the healthy window.
 3. **Measure.** Pink noise plays through the PA while the console streams its
    120-band RTA over TCP. The app averages the response for a clean, repeatable
-   curve.
+   curve. For a spatial set, the operator moves the microphone between captures;
+   accepted positions are saved individually and combined only when the set is
+   finished.
 4. **Solve.** The response is normalized, smoothed and fitted against the target
    with a weighted, regularized solver. Boost, cut, per-pass and adjacent-band
    limits — plus null protection — keep the correction inside the GEQ's safe
@@ -131,8 +166,10 @@ WING AutoEQ ──▶ 31-band GEQ or PIA 560 · mic preamp gain · channel pans 
 
 ## Screenshots
 
-The guided workflow keeps one decision per screen. These screens show the
-disconnected first-run state; live data appears once a console is connected.
+The guided workflow keeps one decision per screen. The images below show the
+previous teal theme and the disconnected first-run state; the current build uses
+the WING-inspired gold/graphite theme, and live data appears once a console is
+connected.
 
 | Connect: console | Connect: reference mic |
 |:---:|:---:|
@@ -201,6 +238,19 @@ console once before the first run:
 4. **Place the microphone** where people sit, then press **Start automatic
    tune** on **Tonal tune** or **Measure** and confirm. The app handles gain,
    noise, measurement, correction and verification.
+   For a coverage area rather than one seat, use **Measure → Multi-position
+   average → Start spatial set**. Capture the center position first, then move
+   the mic at least 30 cm (1 ft) between positions at the same listening
+   height. Three to five positions is a starting point; a wide or asymmetric
+   room may need more. Stay inside the speaker's coverage and do not mix left
+   and right speakers in one set. After at least two accepted positions, choose
+   **Build spatial average** and review the correction. Discard the set if the
+   signal path or microphone placement changes.
+   Every capture — an automatic pass, a manual measurement or each spatial
+   position — begins with its own two-second signal-off floor, so SNR needs no
+   extra step. The separate **Capture noise floor (2 s)** button is still there
+   for checking the room before tuning; it is refused while a set is open so the
+   positions stay comparable.
    For a manual wireless measurement, the app trims the WING reference-mic
    preamp in 3 dB steps toward the healthy input window (raising a quiet mic,
    lowering a hot one) and restores the previous gain if the run is stopped or
@@ -233,6 +283,7 @@ source is restored when the console reconnects.
 | Destination verification | The selected bus, insert point and GEQ slot are checked before a measurement is bound to them. |
 | Per-band verification | All active bands (31 for a GEQ, 10 for PIA 560) and the output gain/trim are read back after the write. If a value does not verify, the app attempts to roll back every band and trim value it wrote and reports any failure. |
 | Stale-state protection | A restore re-reads the console and aborts if the GEQ no longer matches the expected state. |
+| Mute isolation | Before each measurement the app snapshots every input, aux, bus, matrix and main mute it will change, verifies the writes, and restores exactly those states on completion, Stop, failure, disconnect or quit. The reference mic, the oscillator-fed channel(s) and the selected target are never muted. A force-quit during a capture is the one case the app cannot undo; check the WING mutes before the next service. |
 
 ## Measurement sources
 
@@ -287,6 +338,18 @@ Run the built-in DSP and optimizer selftest:
 cargo run -p wing-autoeq -- --selftest
 ```
 
+Capture the console RTA for protocol/scale diagnosis (read-only; no writes are
+enabled):
+
+```bash
+cargo run -p wing-autoeq -- --wing-rta-probe 192.168.1.10 --channel 1 --seconds 15 > rta.jsonl
+```
+
+Each line is one JSON frame with elapsed time, sequence, input level and all 120
+band levels, so it can be compared with the console meter and an independent
+analyzer. The probe never changes the show file. Its transport read has no
+separate timeout, so interrupt it if a console stops delivering frames.
+
 Run the complete test suite:
 
 ```bash
@@ -307,7 +370,10 @@ Connect page exposes the same check interactively.
 ## Validation status
 
 **Implemented and tested in software:** the DSP pipeline and C++ parity fixtures,
-GEQ response model, optimizer limits, storage, protocol parsing, and the
+GEQ response model, optimizer limits, storage, protocol parsing, power-domain
+multi-position averaging with strict path/RTA context checks, signal-off
+noise-floor capture with worst-band and median SNR, an app-level spatial workflow test
+(start → capture → partial set → remove last → average → Review), and the
 measurement, apply, verify, rollback and restore flows.
 
 **Not yet validated on hardware:** the acoustic loop from console to room and
@@ -317,7 +383,9 @@ interpolation are design assumptions), and the automatic tune running end to end
 against a console. Phantom power and the selected input identity are not yet
 verified by the app, and the input-meter clipping ceiling is provisional until
 the WING protocol profile is characterized. Speaker balance is a relative level
-check at one microphone position, not an SPL calibration.
+check at one microphone position, not an SPL calibration. The noise-floor/SNR
+warning and block thresholds, floor repeatability and the quiet-room workflow
+have not been checked acoustically; the SNR values are software-tested only.
 
 The physical-console acceptance plan, including read-only, oscillator,
 measurement, GEQ, write and acoustic passes, is in

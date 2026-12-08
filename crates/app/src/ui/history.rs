@@ -7,9 +7,10 @@ impl AutoEqApp {
     pub(crate) fn ui_history(&mut self, ui: &mut egui::Ui) {
         page_header(
             ui,
-            "Library · this Mac",
+            Some("Saved on this Mac"),
             "History",
-            "Every measurement, correction and GEQ snapshot is kept here so you can undo or compare a service later.",
+            "Every tune keeps its measurement, the correction and a backup of the EQ from \
+             before. That is what makes an undo possible.",
         );
 
         if self.last_receipt.is_none()
@@ -41,7 +42,7 @@ impl AutoEqApp {
                     .color(MUTED),
                 );
                 ui.add_space(10.0);
-                if ui.add(accent_button("Open tonal tune")).clicked() {
+                if ui.add(accent_button("Start tuning")).clicked() {
                     self.tab = Tab::Start;
                 }
             });
@@ -193,7 +194,7 @@ impl AutoEqApp {
                         RichText::new(format!(
                             "{} · {} · {} · RMS {:.2} → {:.2} dB · {}",
                             fmt_date(record.created_epoch_s),
-                            record.target_name,
+                            friendly_curve_name(&record.target_name),
                             if record.slot == crate::PIA_SLOT {
                                 "PIA 560".to_string()
                             } else {

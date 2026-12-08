@@ -233,6 +233,63 @@ fn pia_without_output_gain_still_reads_and_writes_bands() {
 }
 
 #[test]
+fn isolation_mutes_other_inputs_and_outputs_then_restores_them() {
+    let mut c = controller();
+    c.set_writes_enabled(true);
+    let target = Destination::new(StripKind::Bus, 1);
+    let snapshot = c.isolate_for_measurement(target, 1, &[3]).unwrap();
+    assert!(!snapshot.is_empty());
+    let mute = |c: &mut WingController<MockTransport>, kind, index| {
+        c.read_strip_mute(Destination::new(kind, index)).unwrap()
+    };
+    // Reference mic and the oscillator feed stay live; another input is muted.
+    assert_eq!(mute(&mut c, StripKind::Channel, 1), Some(false));
+    assert_eq!(mute(&mut c, StripKind::Channel, 2), Some(true));
+    assert_eq!(mute(&mut c, StripKind::Channel, 3), Some(false));
+    // The target output stays live; every other output is muted.
+    assert_eq!(mute(&mut c, StripKind::Bus, 1), Some(false));
+    assert_eq!(mute(&mut c, StripKind::Aux, 1), Some(true));
+    assert_eq!(mute(&mut c, StripKind::Main, 1), Some(true));
+    assert_eq!(mute(&mut c, StripKind::Matrix, 1), Some(true));
+
+    c.restore_strip_mutes(&snapshot).unwrap();
+    for kind in StripKind::all() {
+        for index in 1..=kind.max_index() {
+            if let Some(muted) = mute(&mut c, kind, index) {
+                assert!(!muted, "{} {index} should be restored", kind.label());
+            }
+        }
+    }
+}
+
+#[test]
+fn isolation_leaves_already_muted_strips_alone() {
+    let mut c = controller();
+    c.set_writes_enabled(true);
+    let muted_input = Destination::new(StripKind::Channel, 1);
+    c.set_strip_mute_verified(muted_input, true).unwrap();
+    let target = Destination::new(StripKind::Main, 1);
+    let snapshot = c.isolate_for_measurement(target, 2, &[]).unwrap();
+    assert!(!snapshot
+        .changed
+        .iter()
+        .any(|(destination, _)| *destination == muted_input));
+    c.restore_strip_mutes(&snapshot).unwrap();
+    assert_eq!(c.read_strip_mute(muted_input).unwrap(), Some(true));
+}
+
+#[test]
+fn a_second_isolation_pass_records_no_new_changes() {
+    let mut c = controller();
+    c.set_writes_enabled(true);
+    let target = Destination::new(StripKind::Bus, 1);
+    let first = c.isolate_for_measurement(target, 1, &[3]).unwrap();
+    let second = c.isolate_for_measurement(target, 1, &[3]).unwrap();
+    assert!(second.is_empty());
+    c.restore_strip_mutes(&first).unwrap();
+}
+
+#[test]
 fn writes_are_disabled_by_default() {
     let mut c = controller();
     let err = c

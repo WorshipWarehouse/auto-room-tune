@@ -7,103 +7,122 @@ impl AutoEqApp {
     pub(crate) fn top_bar(&mut self, ui: &mut egui::Ui) {
         ui.columns(2, |cols| {
             cols[0].horizontal_centered(|ui| {
-                brand_mark(ui);
-                ui.add_space(4.0);
-                ui.label(RichText::new("WING").size(18.0).strong().color(ACCENT));
-                ui.label(RichText::new("AUTO EQ").size(18.0).strong().color(TEXT));
-                ui.add_space(12.0);
-                let (line, _) = ui.allocate_exact_size(Vec2::new(1.0, 18.0), Sense::hover());
-                ui.painter().rect_filled(line, 0.0, BORDER);
-                ui.add_space(10.0);
-                ui.label(
-                    RichText::new("WIRELESS TONAL BALANCE")
-                        .size(9.0)
-                        .strong()
-                        .color(MUTED),
+                ui.add(egui::Image::from_texture((
+                    self.brand_icon.id(),
+                    Vec2::splat(32.0),
+                )));
+                ui.add_space(8.0);
+                // WING's yellow name plate, black lettering: the console's most
+                // recognisable header element.
+                let (plate, _) = ui.allocate_exact_size(Vec2::new(52.0, 24.0), Sense::hover());
+                ui.painter().rect_filled(plate, RADIUS_CONTROL, ACCENT);
+                ui.painter().text(
+                    plate.center(),
+                    Align2::CENTER_CENTER,
+                    "WING",
+                    FontId::proportional(15.0),
+                    BG,
                 );
+                ui.add_space(8.0);
+                ui.label(RichText::new("AUTO EQ").size(18.0).strong().color(TEXT));
             });
             cols[1].with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.add_space(6.0);
-                if let Some(id) = &self.identity {
-                    status_chip(ui, true, format!("{} · {}", short(&id.name, 18), id.host));
-                    ui.add_space(8.0);
-                } else {
-                    status_chip(ui, false, "NO CONSOLE".into());
-                }
-                if self.identity.is_none() {
-                    // The empty side keeps the layout balanced at narrow widths.
-                } else if self.wants_rta() {
-                    let recent = self
-                        .rta_last_seen
-                        .map(|t| t.elapsed() < std::time::Duration::from_secs(1))
-                        .unwrap_or(false);
-                    status_chip(
-                        ui,
-                        recent,
-                        if recent {
-                            format!("RTA LIVE · CH{}", self.rta_channel_applied)
-                        } else {
-                            "RTA WAITING".into()
-                        },
-                    );
-                } else {
-                    status_chip(
-                        ui,
-                        self.audio_status.running,
-                        if self.audio_status.running {
-                            "USB INPUT LIVE".into()
-                        } else {
-                            "USB INPUT OFF".into()
-                        },
-                    );
-                }
+                ui.add_space(4.0);
                 if self.identity.is_some() {
                     if let Some(frame) = self.rta_frame.as_ref() {
-                        ui.add_space(8.0);
                         input_meter(ui, frame.input_db, "MIC");
+                        ui.add_space(6.0);
                     }
+                }
+                if let Some(id) = &self.identity {
+                    if self.wants_rta() {
+                        let live = self.rta_live();
+                        status_chip(
+                            ui,
+                            live,
+                            if live {
+                                "HEARING THE ROOM".into()
+                            } else {
+                                "MIC IDLE".into()
+                            },
+                        );
+                    } else {
+                        status_chip(
+                            ui,
+                            self.audio_status.running,
+                            if self.audio_status.running {
+                                "USB MIC LIVE".into()
+                            } else {
+                                "USB MIC OFF".into()
+                            },
+                        );
+                    }
+                    ui.add_space(6.0);
+                    status_chip(ui, true, format!("{} · {}", short(&id.name, 16), id.host));
+                } else {
+                    status_chip(ui, false, "NO CONSOLE".into());
                 }
             });
         });
     }
 
     pub(crate) fn sidebar(&mut self, ui: &mut egui::Ui) {
-        ui.add_space(16.0);
-        ui.label(RichText::new("TUNE A ROOM").size(9.0).strong().color(MUTED));
+        ui.add_space(18.0);
         ui.label(
-            RichText::new("Guided console setup")
-                .size(10.0)
-                .color(MUTED),
+            RichText::new("WING Auto EQ")
+                .size(14.0)
+                .strong()
+                .color(TEXT),
+        );
+        ui.add_space(2.0);
+        ui.label(RichText::new("Guided room tuning").size(11.0).color(MUTED));
+        ui.add_space(18.0);
+
+        let connect_done = self.identity.is_some() && self.input_ready();
+        let measure_done = self.measurement_usable;
+        let fix_done = self.last_receipt.is_some();
+        let done = [connect_done, measure_done, fix_done]
+            .into_iter()
+            .filter(|done| *done)
+            .count();
+
+        progress_meter(ui, done, 3);
+        ui.add_space(6.0);
+        ui.label(
+            RichText::new(match done {
+                0 => "Nothing done yet".to_string(),
+                3 => "All three steps done".to_string(),
+                n => format!("{n} of 3 steps done"),
+            })
+            .size(10.5)
+            .color(if done == 3 { OK } else { MUTED }),
         );
         ui.add_space(14.0);
 
-        let ready = [
-            self.identity.is_some(),
-            self.measurement_usable,
-            self.last_receipt.is_some(),
-        ]
-        .into_iter()
-        .filter(|ready| *ready)
-        .count();
-        ui.label(
-            RichText::new(format!("{ready} of 3 steps ready"))
-                .size(9.5)
-                .color(if ready == 3 { OK } else { MUTED }),
-        );
-        ui.add_space(8.0);
-
         let mut chosen = None;
-        for (tab, step, label) in [
-            (Tab::Start, "◆", "Tonal tune"),
-            (Tab::Setup, "1", "Connect"),
-            (Tab::Measure, "2", "Measure"),
-            (Tab::Tune, "3", "Review"),
-            (Tab::History, "≡", "History"),
+        for (tab, badge, label, detail, is_done) in [
+            (Tab::Start, "◆", "Start here", "What to do next", false),
+            (Tab::Setup, "1", "Connect", "Console and mic", connect_done),
+            (
+                Tab::Measure,
+                "2",
+                "Measure",
+                "Listen to the room",
+                measure_done,
+            ),
+            (Tab::Tune, "3", "Fix it", "Review and apply", fix_done),
+            (Tab::History, "≡", "History", "Undo or compare", false),
         ] {
-            if nav_item(ui, step, label, self.tab == tab, self.tab_state(tab)).clicked() {
+            // A finished step needs no colour dot: the tick already says it.
+            let state = match tab {
+                Tab::Start | Tab::History => None,
+                _ if is_done => None,
+                _ => Some(self.tab_state(tab)),
+            };
+            if nav_item(ui, badge, label, detail, self.tab == tab, is_done, state).clicked() {
                 chosen = Some(tab);
             }
-            ui.add_space(2.0);
+            ui.add_space(3.0);
         }
         if let Some(tab) = chosen {
             self.tab = tab;
@@ -112,82 +131,64 @@ impl AutoEqApp {
         ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
             ui.add_space(14.0);
             ui.label(
-                RichText::new(format!("v{}", env!("CARGO_PKG_VERSION")))
-                    .size(8.5)
+                RichText::new(format!("Version {}", env!("CARGO_PKG_VERSION")))
+                    .size(9.5)
                     .color(MUTED),
             );
-            ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                let write = self.write_activity();
-                ui.label(
-                    RichText::new("●")
-                        .size(9.0)
-                        .color(if write { WARN } else { OK }),
-                );
-                ui.label(
-                    RichText::new(if write {
-                        "WRITE SESSION"
-                    } else {
-                        "SAFE WRITES"
-                    })
-                    .size(9.0)
-                    .strong()
-                    .color(if write { WARN } else { OK }),
-                );
-            });
-            ui.label(
-                RichText::new("snapshot · verify · undo")
-                    .size(9.0)
+            ui.add_space(8.0);
+            // A wrapped label, not hint(): inside a bottom-up sidebar layout a
+            // nested allocate_ui measures its height before wrapping and the
+            // third line paints over the version number underneath.
+            ui.add(
+                egui::Label::new(
+                    RichText::new(
+                        "Every change is backed up first. Nothing is written without your OK.",
+                    )
+                    .size(TYPE_SMALL)
                     .color(MUTED),
+                )
+                .wrap_mode(egui::TextWrapMode::Wrap),
             );
             ui.add_space(10.0);
 
             let (rect, _) =
-                ui.allocate_exact_size(Vec2::new(ui.available_width(), 82.0), Sense::hover());
+                ui.allocate_exact_size(Vec2::new(ui.available_width(), 76.0), Sense::hover());
             let painter = ui.painter();
-            painter.rect_filled(rect, 5.0, PANEL_ALT);
+            painter.rect_filled(rect, RADIUS_CARD, PANEL_ALT);
             painter.rect_stroke(
                 rect,
-                5.0,
+                RADIUS_CARD,
                 Stroke::new(1.0, BORDER),
                 egui::StrokeKind::Inside,
             );
             painter.text(
-                rect.left_top() + Vec2::new(11.0, 10.0),
+                rect.left_top() + Vec2::new(12.0, 10.0),
                 Align2::LEFT_TOP,
-                "WING LINK",
-                FontId::proportional(8.0),
+                "CONSOLE",
+                FontId::proportional(9.0),
                 MUTED,
             );
             let online = self.identity.is_some();
             painter.circle_filled(
-                Pos2::new(rect.left() + 15.0, rect.top() + 36.0),
+                Pos2::new(rect.left() + 16.0, rect.top() + 36.0),
                 3.5,
                 if online { OK } else { DANGER },
             );
             painter.text(
-                Pos2::new(rect.left() + 24.0, rect.top() + 36.0),
+                Pos2::new(rect.left() + 25.0, rect.top() + 36.0),
                 Align2::LEFT_CENTER,
-                if online {
-                    if self.wants_rta() {
-                        "Wireless"
-                    } else {
-                        "USB audio"
-                    }
-                } else {
-                    "Offline"
-                },
-                FontId::proportional(11.0),
+                if online { "Connected" } else { "Not connected" },
+                FontId::proportional(12.0),
                 if online { TEXT } else { MUTED },
             );
             painter.text(
-                Pos2::new(rect.left() + 11.0, rect.top() + 54.0),
+                Pos2::new(rect.left() + 12.0, rect.top() + 52.0),
                 Align2::LEFT_TOP,
                 self.identity
                     .as_ref()
-                    .map(|id| short(&format!("{} · {}", id.name, id.host), 25))
-                    .unwrap_or_else(|| "Connect in Setup".into()),
-                FontId::proportional(9.0),
+                    .map(|id| short(&format!("{} · {}", id.name, id.host), 26))
+                    .unwrap_or_else(|| "Set it up in Connect".into()),
+                FontId::proportional(10.0),
                 MUTED,
             );
         });
@@ -195,17 +196,33 @@ impl AutoEqApp {
 
     pub(crate) fn status_bar(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
-            ui.label(RichText::new(self.measure_state_text()).size(10.0).color(
-                if self.measure_state.active() {
-                    ACCENT
-                } else {
-                    MUTED
-                },
-            ));
+            // On Measure the capture card owns the status; repeating it here
+            // would put the same sentence on screen twice.
+            if !self.measure_state.active() || self.tab != Tab::Measure {
+                ui.label(RichText::new(self.measure_state_text()).size(11.0).color(
+                    if self.measure_state.active() {
+                        ACCENT
+                    } else {
+                        MUTED
+                    },
+                ));
+            }
+            // A capture keeps the PA playing if the operator leaves Measure, so
+            // the stop control lives in the bar that every page shares.
+            if self.measure_state.active() && self.tab != Tab::Measure {
+                let stop = egui::Button::new(RichText::new("Stop tone").strong().color(BG))
+                    .fill(DANGER)
+                    .stroke(Stroke::new(1.0, DANGER))
+                    .corner_radius(RADIUS_CONTROL)
+                    .min_size(Vec2::new(0.0, 24.0));
+                if ui.add(stop).clicked() {
+                    self.stop_measurement();
+                }
+            }
             let toast = self.toast.clone();
             if let Some((message, is_error)) = &toast {
                 ui.separator();
-                ui.label(RichText::new(message).size(10.0).color(if *is_error {
+                ui.label(RichText::new(message).size(11.0).color(if *is_error {
                     DANGER
                 } else {
                     OK
@@ -214,31 +231,12 @@ impl AutoEqApp {
                     self.toast = None;
                 }
             }
-            if self.identity.is_some() {
-                ui.separator();
-                let input = if self.wants_rta() {
-                    format!("MIC CH{}", self.settings.mic_channel)
-                } else {
-                    "USB INPUT".into()
-                };
-                let fx = self.eq_slot_label();
-                let analyser = if self.wants_rta() {
-                    "WING RTA"
-                } else {
-                    "ANALYSER"
-                };
-                ui.label(
-                    RichText::new(format!("{input}  ▸  {analyser}  ▸  {fx}  ▸  MAIN"))
-                        .size(9.0)
-                        .color(MUTED),
-                );
-            }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if self.wants_rta() {
                     if let Some(frame) = self.rta_frame.as_ref() {
                         ui.label(
-                            RichText::new(format!("WING RTA {:>6.1} dB", frame.input_db))
-                                .size(10.0)
+                            RichText::new(format!("Room mic  {:>5.1} dB", frame.input_db))
+                                .size(10.5)
                                 .color(MUTED),
                         );
                     }
@@ -250,7 +248,7 @@ impl AutoEqApp {
                             20.0 * level.peak.max(1e-9).log10(),
                             if level.clipped { "   CLIP" } else { "" }
                         ))
-                        .size(10.0)
+                        .size(10.5)
                         .color(if level.clipped { DANGER } else { MUTED }),
                     );
                 }
@@ -260,30 +258,52 @@ impl AutoEqApp {
 
     pub(crate) fn measure_state_text(&self) -> String {
         match &self.measure_state {
-            MeasureState::Idle => match &self.measurement {
-                Some(m) if self.measurement_usable => {
-                    format!("Ready · {:.1} s measurement", m.duration_s)
+            MeasureState::Idle => {
+                if self.spatial_mode {
+                    let positions = self
+                        .spatial_session
+                        .as_ref()
+                        .map(|session| session.capture.len())
+                        .unwrap_or(0);
+                    format!("{positions} seat(s) recorded — one more and the average is ready")
+                } else {
+                    match &self.measurement {
+                        Some(m) if self.measurement_usable => {
+                            format!("Last measurement: {:.1} s, quality good", m.duration_s)
+                        }
+                        Some(_) => "That measurement failed its quality check".into(),
+                        None => "Ready when you are".into(),
+                    }
                 }
-                Some(_) => "Measurement rejected".into(),
-                None => "Ready".into(),
-            },
-            MeasureState::Starting => "Preparing measurement…".into(),
+            }
+            MeasureState::Starting => "Getting ready…".into(),
             MeasureState::AwaitingSignal { .. } => {
                 if self.wants_rta() {
-                    "Waiting for the WING RTA…".into()
+                    "Waiting for the console's test tone…".into()
                 } else {
-                    "Waiting for signal…".into()
+                    "Waiting for sound…".into()
                 }
             }
             MeasureState::Capturing { session, .. } => {
                 let p = session.progress();
-                format!("Measuring {:.1} / {:.1} s", p.elapsed_s, p.required_s)
+                format!("Listening… {:.1} of {:.1} s", p.elapsed_s, p.required_s)
+            }
+            MeasureState::FloorStarting { .. } => "Getting ready to hear the room…".into(),
+            MeasureState::FloorCapturing { session, .. } => {
+                let p = session.progress();
+                format!(
+                    "Hearing the room… {:.1} of {:.1} s",
+                    p.elapsed_s, p.required_s
+                )
+            }
+            MeasureState::PreFloorCapturing { session, .. } => {
+                let p = session.progress();
+                format!(
+                    "Measuring the signal-off noise floor… {:.1} of {:.1} s",
+                    p.elapsed_s, p.required_s
+                )
             }
         }
-    }
-
-    pub(crate) fn write_activity(&self) -> bool {
-        self.osc_started || self.awaiting_apply
     }
 
     fn tab_state(&self, tab: Tab) -> Color32 {
@@ -329,47 +349,59 @@ impl AutoEqApp {
 
 fn nav_item(
     ui: &mut egui::Ui,
-    step: &str,
+    badge: &str,
     label: &str,
+    detail: &str,
     selected: bool,
-    state: Color32,
+    done: bool,
+    state: Option<Color32>,
 ) -> Response {
     let (rect, response) =
-        ui.allocate_exact_size(Vec2::new(ui.available_width(), 38.0), Sense::click());
+        ui.allocate_exact_size(Vec2::new(ui.available_width(), 52.0), Sense::click());
     let painter = ui.painter();
     if selected {
-        painter.rect_filled(rect, 5.0, Color32::from_rgb(0, 38, 42));
+        // A tinted row with an accent edge, not a solid gold block: the
+        // navigator stays calm while the current page is still unmistakable.
+        painter.rect_filled(rect, RADIUS_NAV, ACCENT_SOFT);
         painter.rect_filled(
-            Rect::from_min_size(rect.left_top() + Vec2::new(0.0, 8.0), Vec2::new(2.5, 22.0)),
-            1.0,
+            Rect::from_min_size(
+                Pos2::new(rect.left() + 1.0, rect.center().y - 12.0),
+                Vec2::new(3.0, 24.0),
+            ),
+            1.5,
             ACCENT,
         );
     } else if response.hovered() {
-        painter.rect_filled(rect, 5.0, PANEL_ALT);
+        painter.rect_filled(rect, RADIUS_NAV, PANEL_ALT);
     }
-    painter.circle_filled(
-        Pos2::new(rect.left() + 16.0, rect.center().y),
-        9.0,
-        if selected {
-            ACCENT.gamma_multiply(0.22)
-        } else {
-            Color32::from_rgb(27, 33, 40)
-        },
-    );
+    let center = Pos2::new(rect.left() + 20.0, rect.center().y);
+    painter.circle_filled(center, 11.0, if selected || done { ACCENT } else { FIELD });
     painter.text(
-        Pos2::new(rect.left() + 16.0, rect.center().y),
+        center,
         Align2::CENTER_CENTER,
-        step,
-        FontId::proportional(10.0),
-        if selected { ACCENT } else { MUTED },
+        if done && !selected { "✓" } else { badge },
+        FontId::proportional(11.0),
+        if selected || done { BG } else { MUTED },
     );
     painter.text(
-        Pos2::new(rect.left() + 32.0, rect.center().y),
+        Pos2::new(rect.left() + 40.0, rect.center().y - 8.0),
         Align2::LEFT_CENTER,
         label,
-        FontId::proportional(12.0),
-        if selected { TEXT } else { MUTED },
+        FontId::proportional(13.0),
+        TEXT,
     );
-    painter.circle_filled(Pos2::new(rect.right() - 13.0, rect.center().y), 2.8, state);
+    painter.text(
+        Pos2::new(rect.left() + 40.0, rect.center().y + 9.0),
+        Align2::LEFT_CENTER,
+        detail,
+        FontId::proportional(10.5),
+        MUTED,
+    );
+    // The colour dot only appears while a step is unfinished and it is not the
+    // page you are looking at; the tick covers the finished case.
+    if let Some(tone) = state {
+        let dot = Pos2::new(rect.right() - 12.0, rect.center().y);
+        painter.circle_filled(dot, 2.6, tone);
+    }
     response.on_hover_cursor(CursorIcon::PointingHand)
 }

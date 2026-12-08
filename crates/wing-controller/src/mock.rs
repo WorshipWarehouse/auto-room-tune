@@ -86,6 +86,7 @@ impl MockTransport {
                 &format!("/ch/{n}/postins/mode"),
                 NodeValue::Text("FX".into()),
             );
+            m.add_node(&format!("/ch/{n}/mute"), NodeValue::Integer(0));
         }
         m.add_node("/ch/3/in/conn/grp", NodeValue::Text("OSC".into()));
 
@@ -94,21 +95,25 @@ impl MockTransport {
         m.add_node("/aux/1/preins/on", NodeValue::Integer(0));
         m.add_node("/aux/1/postins/ins", NodeValue::Text("NONE".into()));
         m.add_node("/aux/1/postins/on", NodeValue::Integer(0));
+        m.add_node("/aux/1/mute", NodeValue::Integer(0));
 
         m.add_node("/bus/1/name", NodeValue::Text("Main PA".into()));
         m.add_node("/bus/1/preins/ins", NodeValue::Text("NONE".into()));
         m.add_node("/bus/1/preins/on", NodeValue::Integer(0));
         m.add_node("/bus/1/postins/ins", NodeValue::Text("FX2".into()));
         m.add_node("/bus/1/postins/on", NodeValue::Integer(1));
+        m.add_node("/bus/1/mute", NodeValue::Integer(0));
         m.add_pia("/bus/1/eq");
 
         m.add_node("/main/1/name", NodeValue::Text("Main L/R".into()));
         m.add_node("/main/1/postins/ins", NodeValue::Text("NONE".into()));
         m.add_node("/main/1/postins/on", NodeValue::Integer(0));
+        m.add_node("/main/1/mute", NodeValue::Integer(0));
 
         m.add_node("/mtx/1/name", NodeValue::Text("Delay".into()));
         m.add_node("/mtx/1/postins/ins", NodeValue::Text("NONE".into()));
         m.add_node("/mtx/1/postins/on", NodeValue::Integer(0));
+        m.add_node("/mtx/1/mute", NodeValue::Integer(0));
 
         for slot in 1..=16u8 {
             let model = if slot <= 2 { "GEQ" } else { "NONE" };

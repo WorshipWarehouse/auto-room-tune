@@ -8,6 +8,8 @@
     <string>WING AutoEQ</string>
     <key>CFBundleExecutable</key>
     <string>wing-autoeq</string>
+    <key>CFBundleIconFile</key>
+    <string>AppIcon</string>
     <key>CFBundleIdentifier</key>
     <string>com.worshipwarehouse.wing-autoeq</string>
     <key>CFBundleInfoDictionaryVersion</key>

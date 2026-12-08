@@ -10,7 +10,7 @@ impl AutoEqApp {
         };
         let mut accept = false;
         let mut cancel = false;
-        egui::Window::new("Confirm console action")
+        egui::Window::new("Before we start")
             .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
             .collapsible(false)
             .resizable(false)
@@ -18,37 +18,35 @@ impl AutoEqApp {
             .show(ctx, |ui| match &confirm {
                 Confirm::StartMeasurement => {
                     ui.label(
-                        RichText::new("Generate test noise and measure?")
+                        RichText::new("Play a test tone and measure?")
                             .strong()
                             .size(15.0),
                     );
                     ui.add_space(6.0);
-                    checklist(ui, "WING connected", self.identity.is_some());
-                    checklist(ui, "WING USB input running", self.audio_status.running);
-                    checklist(ui, "Destination selected", self.destination.is_some());
-                    checklist(ui, "31-band GEQ read", self.geq_current.is_some());
-                    checklist(ui, "Goal valid", self.target.validate().is_ok());
+                    checklist(ui, "Console connected", self.identity.is_some());
+                    checklist(ui, "Mic is listening", self.input_ready());
+                    checklist(ui, "Speaker chosen", self.destination.is_some());
+                    checklist(ui, "Speaker EQ read", self.geq_current.is_some());
+                    checklist(ui, "Target looks good", self.target.validate().is_ok());
                     ui.add_space(8.0);
                     ui.label(
                         RichText::new(
-                            "The WING oscillator will be unmuted and the PA will produce noise for \
-                             the selected averaging time. The button below is the confirmation. \
-                             Stop Measurement mutes the oscillator immediately.",
+                            "The app mutes every other console channel and output, captures a \
+                             two-second signal-off floor, then plays the tone for the selected \
+                             averaging time. Your mic and this speaker stay live; Stop restores \
+                             every mute.",
                         )
-                        .size(11.0)
+                        .size(TYPE_BODY)
                         .color(WARN),
                     );
-                    ui.add_space(8.0);
+                    ui.add_space(6.0);
                     ui.label(
                         RichText::new(
-                            "The app verifies that the destination insert points at the selected \
-                             GEQ and that the oscillator feeds a console channel. The measurement \
-                             mic must be connected to a WING input and carried by the WING USB \
-                             input. If the input is outside the healthy window, the app may adjust \
-                             the WING reference-mic preamp in 3 dB verified steps; the previous gain \
-                             is restored if the measurement fails or is stopped.",
+                            "The mic must be on a WING input. If its level is outside the \
+                             healthy window, the app may adjust the reference-mic preamp and \
+                             then put it back.",
                         )
-                        .size(11.0)
+                        .size(TYPE_SMALL)
                         .color(MUTED),
                     );
                     ui.add_space(10.0);
@@ -62,63 +60,48 @@ impl AutoEqApp {
                     });
                 }
                 Confirm::AutoTune => {
-                    ui.label(
-                        RichText::new("Run the tonal tune automatically?")
-                            .strong()
-                            .size(15.0),
+                    ui.set_max_width(460.0);
+                    ui.label(RichText::new("Tune the room now?").strong().size(17.0));
+                    ui.add_space(2.0);
+                    hint(ui, "A few minutes. You can stop at any time.");
+                    ui.add_space(10.0);
+                    checklist(ui, "Console connected", self.identity.is_some());
+                    checklist(ui, "Mic is listening", self.rta_live());
+                    checklist(ui, "Speaker chosen", self.destination.is_some());
+                    checklist(ui, "Speaker EQ read", self.geq_current.is_some());
+                    checklist(ui, "Target looks good", self.target.validate().is_ok());
+                    ui.add_space(10.0);
+                    body_text(
+                        ui,
+                        &format!(
+                            "The speakers play a test tone up to {} times while the app \
+                             works out the correction. Your current EQ is backed up first, and \
+                             only the speaker you picked is changed.",
+                            self.settings.auto_passes.clamp(1, 5)
+                        ),
                     );
-                    ui.add_space(6.0);
-                    checklist(ui, "WING connected", self.identity.is_some());
-                    checklist(ui, "WING RTA streaming", self.rta_live());
-                    checklist(ui, "Destination selected", self.destination.is_some());
-                    checklist(ui, "31-band GEQ read", self.geq_current.is_some());
-                    checklist(ui, "Goal valid", self.target.validate().is_ok());
-                    ui.add_space(8.0);
                     if self.settings.stereo_pair {
-                        ui.label(
-                            RichText::new(
-                                "Make sure only the selected speaker is audible — use solo or \
-                                 mute the other speaker on the WING.",
-                            )
-                            .size(10.5)
-                            .color(MUTED),
+                        ui.add_space(6.0);
+                        hint(
+                            ui,
+                            &format!(
+                                "This run tunes the {} speaker only.",
+                                self.settings.pair_side.label().to_lowercase()
+                            ),
                         );
                     }
-                    ui.label(
-                        RichText::new(format!(
-                            "The app will take over the WING input gain, oscillator level and RTA \
-                             source, then run up to {} measure → correct → verify passes toward \
-                             {}{}. Each GEQ write is snapshotted and verified. The oscillator is \
-                             muted and the RTA settings are restored when it finishes.",
-                            self.settings.auto_passes.clamp(1, 5),
-                            self.goal_label(),
-                            if self.settings.stereo_pair {
-                                format!(
-                                    " on the {} speaker",
-                                    self.settings.pair_side.label().to_lowercase()
-                                )
-                            } else {
-                                String::new()
-                            }
-                        ))
-                        .size(11.5)
-                        .color(WARN),
-                    );
-                    ui.add_space(6.0);
+                    ui.add_space(8.0);
                     ui.label(
                         RichText::new(
-                            "Stay with the console while the run is active; there is no \
-                             console-side dead-man switch yet. macOS will notify you when the run \
-                             finishes. Stop at any time from Start or Measure: the test noise stops \
-                             immediately, and a GEQ write in progress is verified before the RTA and \
-                             preamp are restored.",
+                            "Leave the console alone while it runs. Stop silences the tone \
+                             and puts the settings back.",
                         )
-                        .size(11.0)
-                        .color(MUTED),
+                        .size(TYPE_BODY)
+                        .color(WARN),
                     );
                     ui.add_space(10.0);
                     ui.horizontal(|ui| {
-                        if ui.add(accent_button("Start automatic tune")).clicked() {
+                        if ui.add(accent_button("Tune now")).clicked() {
                             accept = true;
                         }
                         if ui.button("Cancel").clicked() {
@@ -135,54 +118,31 @@ impl AutoEqApp {
                     ui.add_space(6.0);
                     ui.label(
                         RichText::new(format!(
-                            "The test noise will play while the app pans the oscillator-fed channel(s) \
-                             {} hard left, then hard right. It averages the microphone level and \
-                             frequency response on each side, then restores the original pans. Put the \
-                             mic at the center listening seat and keep the room quiet.",
+                            "The test noise pans the oscillator-fed channel(s) {} hard left, then \
+                             hard right, and averages the level and response on each side. Put the \
+                             mic at the center seat and keep the room quiet.",
                             self.routed_channels
                                 .iter()
                                 .map(|c| format!("CH{c}"))
                                 .collect::<Vec<_>>()
                                 .join(", ")
                         ))
-                        .size(11.5)
+                        .size(TYPE_BODY)
                         .color(WARN),
                     );
-                    ui.label(
-                        RichText::new(
-                            "The WING RTA is temporarily pointed at the measurement input for the \
-                             sweep; its previous configuration is restored with the pans.",
-                        )
-                        .size(10.5)
-                        .color(MUTED),
-                    );
-                    ui.label(
-                        RichText::new(
-                            "If both sides are outside the healthy input window, the app may adjust \
-                             the WING reference-mic preamp gain in verified steps (test noise is \
-                             muted while each change is written). A \
-                             confirmation reuses the baseline gain so the level comparison stays \
-                             valid.",
-                        )
-                        .size(10.5)
-                        .color(MUTED),
+                    ui.add_space(6.0);
+                    body_text(
+                        ui,
+                        "The app points the WING RTA at the measurement input and adjusts the \
+                         reference-mic preamp if the level is outside the healthy window; both are \
+                         restored afterwards.",
                     );
                     ui.add_space(6.0);
-                    ui.label(
-                        RichText::new(if self.settings.stereo_pair {
-                            "This compares relative level and 100 Hz–10 kHz response at one seat; it \
-                             is not an SPL calibration. It assumes the oscillator-fed channels reach \
-                             the left and right speakers separately. In the speaker-pair workflow it \
-                             proposes one per-side GEQ trim, then reruns this sweep to confirm. A \
-                             level trim cannot correct an EQ mismatch."
-                        } else {
-                            "This compares relative level and 100 Hz–10 kHz response at one seat; it \
-                             is not an SPL calibration. It assumes the oscillator-fed channels reach \
-                             the left and right speakers separately. A level trim cannot correct an EQ \
-                             mismatch."
-                        })
-                        .size(11.0)
-                        .color(MUTED),
+                    hint(
+                        ui,
+                        "This compares relative level and 100 Hz–10 kHz response at one seat, not \
+                         SPL. It assumes each oscillator-fed channel reaches its own speaker, and a \
+                         level trim cannot fix an EQ mismatch.",
                     );
                     ui.add_space(10.0);
                     ui.horizontal(|ui| {
@@ -236,7 +196,7 @@ impl AutoEqApp {
                             .size(15.0),
                     );
                     ui.add_space(6.0);
-                    checklist(ui, "WING connected", self.identity.is_some());
+                    checklist(ui, "Console connected", self.identity.is_some());
                     checklist(
                         ui,
                         &format!("{} GEQ still selected", plan.side.label()),
@@ -460,7 +420,7 @@ impl AutoEqApp {
                     );
                     ui.add_space(10.0);
                     ui.horizontal(|ui| {
-                        if ui.add(egui::Button::new("Delete").fill(DANGER)).clicked() {
+                        if ui.add(danger_button("Delete")).clicked() {
                             accept = true;
                         }
                         if ui.button("Cancel").clicked() {

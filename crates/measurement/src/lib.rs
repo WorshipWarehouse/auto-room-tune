@@ -5,16 +5,23 @@
 //! that response is trustworthy enough to hand to the optimiser.
 
 pub mod calibration;
+pub mod noise;
 pub mod quality;
 pub mod response;
 pub mod session;
+pub mod spatial;
 
 pub use calibration::MicCalibration;
+pub use noise::{
+    apply_signal_to_noise, signal_to_noise, NoiseFloor, NoiseFloorSession, SnrReport,
+    MIN_NOISE_FLOOR_SECONDS, SNR_BLOCK_DB, SNR_WARN_DB,
+};
 pub use quality::{QualityIssue, QualityReport};
 pub use response::{FrequencyResponse, ResponsePoint};
 pub use session::{
     smooth_power, MeasurementConfig, MeasurementProgress, MeasurementResult, MeasurementSession,
 };
+pub use spatial::{average_positions, SpatialCapture};
 
 pub use audio_engine::bands::interpolate_log;
 
@@ -34,6 +41,8 @@ pub enum MeasurementError {
     SampleRateChanged { expected: u32, got: u32 },
     #[error("measurement is too short ({seconds:.2} s, minimum {minimum:.2} s)")]
     TooShort { seconds: f64, minimum: f64 },
+    #[error("no usable signal-off level reached the input")]
+    NoSignal,
     #[error("invalid measurement configuration: {0}")]
     Config(String),
     #[error("invalid frequency response: {0}")]

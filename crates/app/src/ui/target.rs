@@ -71,7 +71,7 @@ impl AutoEqApp {
                 self.curve_error = None;
             }
             if let Some(id) = self.selected_curve_id.clone() {
-                if ui.add(egui::Button::new("Delete").fill(DANGER)).clicked() {
+                if ui.add(danger_button("Delete")).clicked() {
                     self.delete_saved_curve(&id);
                 }
             }

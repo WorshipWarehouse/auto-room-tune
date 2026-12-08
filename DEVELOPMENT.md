@@ -1,6 +1,6 @@
 # Development status
 
-Last verified: 2026-12-07. Rust 1.98.1, macOS, workspace at `wing-autoeq/`.
+Last verified: 2026-12-08. Rust 1.98.1, macOS, workspace at `wing-autoeq/`.
 
 ## Milestones
 
@@ -19,18 +19,33 @@ Last verified: 2026-12-07. Rust 1.98.1, macOS, workspace at `wing-autoeq/`.
 ```text
 cargo check --workspace        clean (no warnings)
 cargo fmt --all -- --check     clean
-cargo test --workspace         157 passed, 0 failed
+cargo test --workspace         187 passed, 0 failed
 cargo run -p wing-autoeq -- --selftest
   audio DSP: OK; optimizer: 1.47 dB improvement
   PASS
 ```
 
-Test breakdown: app 49, audio-engine 5 unit + 3 C++ parity, geq 11, measurement
-16, optimizer 23, storage 16, target-curves 8, wing-controller 26 (mock console).
+Test breakdown: app 60, audio-engine 5 unit + 3 C++ parity, geq 11, measurement
+34, optimizer 23, storage 17, target-curves 8, wing-controller 26 (mock console).
 The app suite covers the measurement routing binding, apply-versus-restore
 completion semantics, WING USB device detection, permission-state mapping and
-capture-error classification, plus conversion of a 120-band WING RTA frame into
-the measurement spectrum. The controller suite covers RTA word/channel-level
+capture-error classification, conversion of a 120-band WING RTA frame into the
+measurement spectrum, and an in-process spatial workflow test: it starts a set,
+captures positions through the USB frame path, checks the partial set is not
+usable, removes the last position, captures again, builds the average and
+confirms Review still has to generate the correction (then generates one). The
+position context is recorded when the worker confirms preparation and is
+consumed at capture, so the worker's normal oscillator mute, which clears the
+live routing, cannot invalidate an accepted position. Further tests prove a
+position whose verified console RTA configuration changed is refused, RTA drift
+during a capture aborts it, a refused start keeps the open set's context and
+verified RTA, the WING noise-floor path records the verified RTA configuration,
+and a failed floor frame restores the previous RTA (a recording WingService
+asserts the restore command and its ordering). The saved floor is keyed by
+console host and serial, a failed preamp read refuses preparation instead of
+reusing a stale gain, a failed preparation closes the console write gate, and a
+floor is refused while a spatial set is open so every position shares it. None needs a console or audio device; all use disconnected service handles
+and synthetic frames. The controller suite covers RTA word/channel-level
 decoding and short-frame rejection;
 the controller suite includes stale-state refusal for apply and restore, rollback,
 and emergency mute while the write gate is closed.
@@ -142,9 +157,17 @@ access is required except the local WING connection.
   repository secrets and a signed release run.
 6. **Reconnect UX**: heartbeat currently detects loss and clears state; automatic
   reconnect/backoff is not implemented.
-7. **App-level automated test**: the UI workflow has no end-to-end test harness.
-8. **Richer measurement**: time alignment, multi-position averaging and
-  coherence/IR-based validation are not implemented.
+7. **App-level automated test**: the spatial measurement workflow now has an
+  in-process test (synthetic frames, disconnected services), but the wider UI
+  still has no click-through or renderer-level harness.
+8. **Richer measurement**: time alignment and coherence/IR-based validation are
+  not implemented. Manual multi-position averaging now exists in the app
+  (2–32 positions, power-domain average, RMS spread warning, strict
+  path/RTA-config context checks); it is not an automatic spatial measurement or
+  a phase-aligned average. Signal-off noise-floor capture and worst-band/median
+  SNR are implemented as a warning/blocking confidence check; run-to-run repeatability
+  and a calibrated confidence score are still missing, and the thresholds need
+  acoustic validation.
 
 ## Known issues and limitations
 

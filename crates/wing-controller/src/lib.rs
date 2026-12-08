@@ -212,6 +212,22 @@ pub struct StripInfo {
     pub post: InsertInfo,
 }
 
+/// Mute states captured before a measurement isolates the speaker under test.
+/// Only strips that were actually changed are recorded, so restoring reverses
+/// exactly this operation and never re-enables a channel the operator had
+/// already muted.
+#[derive(Clone, Debug, PartialEq)]
+pub struct IsolationSnapshot {
+    pub target: Destination,
+    pub changed: Vec<(Destination, bool)>,
+}
+
+impl IsolationSnapshot {
+    pub fn is_empty(&self) -> bool {
+        self.changed.is_empty()
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConsoleIdentity {
     pub host: String,
@@ -1497,6 +1513,96 @@ impl<T: WingTransport> WingController<T> {
         let id = self.id_of(&format!("/ch/{channel}/pan"))?;
         self.write_float_verified(id, pan, 1.1, "channel pan")?;
         self.read_channel_pan(channel)
+    }
+
+    /// Mute state of one strip, or `None` when the strip has no mute node.
+    pub fn read_strip_mute(&mut self, dest: Destination) -> Result<Option<bool>, WingError> {
+        Ok(self
+            .read_optional_int(&format!("{}/mute", dest.prefix_path()))?
+            .map(|value| value != 0))
+    }
+
+    pub fn set_strip_mute_verified(
+        &mut self,
+        dest: Destination,
+        muted: bool,
+    ) -> Result<(), WingError> {
+        if !self.writes_enabled {
+            return Err(WingError::WritesDisabled);
+        }
+        let path = format!("{}/mute", dest.prefix_path());
+        self.write_int_verified(
+            &path,
+            i32::from(muted),
+            &format!("{} {} mute", dest.kind.label(), dest.index),
+        )?;
+        Ok(())
+    }
+
+    /// Mute everything that would otherwise contribute to the microphone
+    /// while the speaker under test is measured: every input channel except
+    /// the reference mic and the oscillator-fed channels, and every aux, bus,
+    /// main and matrix strip except the target destination.
+    ///
+    /// Strips the operator already muted are left alone, so restoring this
+    /// snapshot only undoes what the measurement changed. A failure rolls back
+    /// the mutes already written before returning.
+    pub fn isolate_for_measurement(
+        &mut self,
+        target: Destination,
+        mic_channel: u8,
+        keep_channels: &[u8],
+    ) -> Result<IsolationSnapshot, WingError> {
+        if !self.writes_enabled {
+            return Err(WingError::WritesDisabled);
+        }
+        let mut snapshot = IsolationSnapshot {
+            target,
+            changed: Vec::new(),
+        };
+        let mut to_mute = Vec::new();
+        for n in 1..=CHANNEL_PROBE_MAX {
+            if n == mic_channel || keep_channels.contains(&n) {
+                continue;
+            }
+            let dest = Destination::new(StripKind::Channel, n);
+            if self.read_strip_mute(dest)?.is_some_and(|muted| !muted) {
+                to_mute.push(dest);
+            }
+        }
+        let strips = self.inventory()?;
+        for strip in strips {
+            if strip.destination.kind == StripKind::Channel || strip.destination == target {
+                continue;
+            }
+            if self
+                .read_strip_mute(strip.destination)?
+                .is_some_and(|muted| !muted)
+            {
+                to_mute.push(strip.destination);
+            }
+        }
+        for dest in to_mute {
+            if let Err(e) = self.set_strip_mute_verified(dest, true) {
+                let _ = self.restore_strip_mutes(&snapshot);
+                return Err(e);
+            }
+            snapshot.changed.push((dest, false));
+        }
+        Ok(snapshot)
+    }
+
+    pub fn restore_strip_mutes(&mut self, snapshot: &IsolationSnapshot) -> Result<(), WingError> {
+        let mut first_error = None;
+        for (dest, muted) in snapshot.changed.iter().rev() {
+            if let Err(e) = self.set_strip_mute_verified(*dest, *muted) {
+                first_error.get_or_insert(e);
+            }
+        }
+        match first_error {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
     }
 
     pub fn read_main_balance(&mut self) -> Result<f64, WingError> {

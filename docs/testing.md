@@ -7,19 +7,19 @@ cd wing-autoeq
 cargo test --workspace
 ```
 
-Current result: **157 passed, 0 failed**.
+Current result: **190 passed, 0 failed**.
 
 | Area | Tests | What is covered |
 |---|---:|---|
-| `app` | 49 | measurement routing binding; center-match state transitions, trim plans and self-validating confirmation; reference-mic gain normalization (manual and center match); apply-versus-restore completion semantics; WING USB device detection; PIA destination validation; permission-state mapping; capture-error classification; WING RTA-to-spectrum conversion; automatic-tune preparation, phase transitions, completion rules and pass bounds |
+| `app` | 60 | automatic signal-off floor before every capture and the capture continuing after it; measurement routing binding; prepared-time spatial context (including the verified console RTA configuration) consumed by each position, so the worker's normal oscillator mute cannot invalidate the average; noise-floor context keyed by console host and serial; in-process spatial workflow start → capture → partial set → remove-last → average → Review, including the Review gate on a partial set and successful generation after the average; RTA-context position rejection; RTA drift abort during a capture; a refused start preserving the open set; WING noise-floor success with the verified RTA; failed floor frame restoring the previous RTA with a recording WingService asserting the ordered restore commands; a failed preparation closing the write gate; a floor refused while a spatial set is open; center-match state transitions, trim plans and self-validating confirmation; reference-mic gain normalization (manual and center match); apply-versus-restore completion semantics; WING USB device detection; PIA destination validation; permission-state mapping; capture-error classification; WING RTA-to-spectrum conversion; automatic-tune preparation, phase transitions, completion rules and pass bounds |
 | `audio-engine` unit | 5 | weighting, IEC bands, FFT analyser, calibration |
 | `audio-engine` parity | 3 | 31 bands, 240 hires points, A/B/C/Z vs C++ |
 | `geq` | 11 | centres, quantisation, flatness, cascade, influence matrix, TRU, PIA 560 ten-band mapping |
-| `measurement` | 16 | calibration, quality, averaging, normalisation, sessions |
+| `measurement` | 34 | calibration, quality, averaging, normalisation, sessions, power-domain spatial average with spread and one aggregate SNR warning (not per-position copies), signal-off noise-floor capture, silent/stalled floor refusal, worst-band SNR warning/block thresholds and mismatch refusal |
 | `optimizer` | 23 | error metrics, smoothing, limits, nulls, prediction, PIA active-band constraint |
-| `storage` | 16 | settings, curves, measurements, snapshots, pair profiles, atomic files, IDs |
+| `storage` | 17 | settings, curves, measurements, snapshots, pair profiles, atomic files, IDs, schema compatibility |
 | `target-curves` | 8 | interpolation, CSV, validation, editing |
-| `wing-controller` | 26 | mock discovery, inventory, GEQ mapping, built-in PIA 560 read/write, PIA without an output gain, read-only gate, stale-state refusal for apply/restore, verified writes, trim writes, rollback, oscillator, RTA decoding |
+| `wing-controller` | 29 | mock discovery, inventory, GEQ mapping, built-in PIA 560 read/write, PIA without an output gain, read-only gate, stale-state refusal for apply/restore, verified writes, trim writes, rollback, oscillator, RTA decoding, measurement mute isolation and exact restore |
 
 The mock console is compiled only under `#[cfg(test)]`; it cannot appear in the
 running application. There is no demo mode and no synthetic "live" data.
@@ -125,8 +125,37 @@ Run this on an unused output/insert, not a live PA. Keep monitor levels low.
 - [ ] Confirm a rejected measurement cannot generate a correction.
 - [ ] Start a measurement, stop delivering audio frames, and confirm the UI
   watchdog aborts and mutes after its timeout.
-- [ ] Measure on one destination, then change the destination or insert point;
-  confirm generation/apply is refused.
+- [ ] Before the oscillator starts, confirm every other input channel, aux, bus,
+  matrix and main is muted while the reference mic, the oscillator-fed
+  channel(s) and the selected target stay live. Confirm the target speaker is
+  still audible and the reference mic still feeds the RTA.
+- [ ] Stop, fail or complete the measurement and confirm every mute returns to
+  its previous state, including channels that were muted before the run. Repeat
+  with a disconnect and an app quit.
+- [ ] Change the console RTA source, tap, detector, auto-gain or decay during a
+  position or single measurement; confirm the drift check discards it and the
+  RTA/preamp are restored.
+- [ ] Start a spatial set, capture two positions, remove the last, capture again
+  and build the average; confirm a partial set cannot generate a correction and
+  Review still requires an explicit **Generate correction**.
+- [ ] Start a manual measurement and confirm it captures a two-second
+  signal-off floor before the test noise starts, then continues without an
+  extra click and reports worst/median SNR for that capture. Do the same in
+  both passes of an automatic tune and in each spatial position.
+- [ ] With the oscillator muted, capture the separate signal-off noise floor
+  from the Measure page; confirm it reports a level and length, the console RTA
+  is restored, and the next measurement shows worst/median SNR. While a spatial
+  set is open, confirm the floor button is disabled and the hint says to finish
+  or discard the set. Repeat with the signal left on and confirm the resulting
+  worst-band SNR warns or blocks the measurement rather than being presented as
+  a signal-off floor. Disconnect or mute the mic input during a floor capture
+  and confirm the capture is refused as having no signal and the console RTA is
+  restored.
+- [ ] Raise room noise or lower the test level and confirm a low-SNR warning; at
+  a very low SNR confirm the correction is blocked. Record the values for the
+  threshold validation.
+- [ ] Change the preamp gain after capturing a floor and confirm the app reports
+  that the floor no longer matches instead of showing a stale SNR.
 
 ### 4. GEQ model pass
 
