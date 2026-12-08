@@ -52,19 +52,40 @@ pub struct NoiseFloor {
     pub calibration: Option<String>,
 }
 
+/// A shifted floor must stay below this level: at or above it the console RTA
+/// would be clipping, so the floor no longer describes anything the next
+/// capture could measure.
+pub const FLOOR_CLIP_CEILING_DB: f64 = -0.1;
+
 impl NoiseFloor {
     /// Re-reference this floor to a different preamp gain. The preamp sits
     /// ahead of the console RTA, so a gain change moves every band and the
     /// broadband level by exactly the same number of decibels; the measurement
     /// signal moves identically, so SNR is unchanged and the tone does not have
     /// to be cut to capture a new floor.
-    pub fn shifted_db(&self, delta_db: f64) -> Self {
+    ///
+    /// Returns `None` when the higher gain would push the floor - or its loudest
+    /// band - into full scale. A rescaled floor must never claim levels the
+    /// console could not have measured without clipping; the caller has to
+    /// capture a fresh one instead.
+    pub fn shifted_db(&self, delta_db: f64) -> Option<Self> {
+        if !delta_db.is_finite() {
+            return None;
+        }
+        let band_clips = self
+            .bands
+            .points
+            .iter()
+            .any(|point| point.gain_db + delta_db > FLOOR_CLIP_CEILING_DB);
+        if band_clips || self.level_dbfs + delta_db > FLOOR_CLIP_CEILING_DB {
+            return None;
+        }
         let mut shifted = self.clone();
         for point in &mut shifted.bands.points {
             point.gain_db += delta_db;
         }
         shifted.level_dbfs += delta_db;
-        shifted
+        Some(shifted)
     }
 }
 
@@ -348,6 +369,47 @@ mod tests {
     use audio_engine::BAND_COUNT;
 
     #[test]
+    fn a_floor_that_would_clip_is_not_rescaled() {
+        let mut floor = NoiseFloor {
+            bands: FrequencyResponse::new(vec![
+                ResponsePoint {
+                    frequency_hz: 100.0,
+                    gain_db: -30.0,
+                },
+                ResponsePoint {
+                    frequency_hz: 200.0,
+                    gain_db: -31.0,
+                },
+            ])
+            .unwrap(),
+            level_dbfs: -50.0,
+            peak: 0.01,
+            clipped: false,
+            duration_s: 2.0,
+            blocks: 10,
+            sample_rate: 48_000,
+            fft_size: 16_384,
+            config: MeasurementConfig::default(),
+            captured_epoch_s: 1,
+            calibration: None,
+        };
+        assert!(
+            floor.shifted_db(2.0).is_some(),
+            "a shift that stays below full scale is usable"
+        );
+
+        // Full scale is the ceiling: a floor that would reach it cannot
+        // describe a capture the console could actually make.
+        floor.level_dbfs = -1.0;
+        assert!(floor.shifted_db(3.0).is_none());
+
+        // One loud band is enough to refuse the shift.
+        floor.level_dbfs = -50.0;
+        floor.bands.points[1].gain_db = -0.5;
+        assert!(floor.shifted_db(3.0).is_none());
+    }
+
+    #[test]
     fn shifting_a_floor_moves_every_band_with_the_preamp() {
         let floor = NoiseFloor {
             bands: FrequencyResponse::new(vec![
@@ -373,7 +435,9 @@ mod tests {
             calibration: None,
         };
 
-        let shifted = floor.shifted_db(3.0);
+        let shifted = floor
+            .shifted_db(3.0)
+            .expect("a quiet floor rescales cleanly");
 
         assert_eq!(shifted.level_dbfs, -47.0);
         assert_eq!(shifted.bands.points[0].gain_db, -57.0);

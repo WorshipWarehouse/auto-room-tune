@@ -167,6 +167,12 @@ pub struct QualityReport {
     pub snr_median_db: Option<f64>,
     #[serde(default)]
     pub snr_worst_frequency_hz: Option<f64>,
+    /// Set when the SNR comparison used a floor that was not captured at the
+    /// gain this measurement used, e.g. rescaled across a preamp change, so a
+    /// reviewer can see the floor's provenance. `None` for a floor captured on
+    /// exactly this path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub noise_floor_note: Option<String>,
 }
 
 impl QualityReport {

@@ -357,6 +357,7 @@ impl MeasurementSession {
             snr_worst_db: None,
             snr_median_db: None,
             snr_worst_frequency_hz: None,
+            noise_floor_note: None,
         };
 
         // The result is returned even when unusable: the UI must be able to

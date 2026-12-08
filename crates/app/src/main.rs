@@ -357,6 +357,19 @@ fn optional_rta_matches(actual: &Option<RtaConfig>, expected: &Option<RtaConfig>
 struct StoredNoiseFloor {
     floor: measurement::NoiseFloor,
     context: NoiseFloorContext,
+    /// The preamp gain this floor was actually captured at, when it has since
+    /// been rescaled. Measurements that use it record where the floor came
+    /// from, so a reviewer can tell it was not captured at their gain.
+    rescaled_from_gain_db: Option<f64>,
+}
+
+/// Explain a floor carried across a preamp change, for the saved measurement.
+fn rescaled_floor_note(from_gain_db: f64, to_gain_db: f64) -> String {
+    format!(
+        "Noise floor rescaled from {from_gain_db:+.1} dB to {to_gain_db:+.1} dB preamp gain \
+         ({:+.1} dB). The preamp moves the floor and the signal equally, so SNR is unchanged.",
+        to_gain_db - from_gain_db
+    )
 }
 
 enum FloorMismatch {
@@ -2216,9 +2229,16 @@ impl AutoEqApp {
             let rescaled = self.noise_floor.as_ref().and_then(|stored| {
                 let delta = stored.gain_shift(self)?;
                 let context = NoiseFloorContext::capture(self)?;
+                // Raising the preamp raises the floor with it. A shift that
+                // would reach full scale cannot describe this capture, so it
+                // returns None and a fresh floor is captured instead.
+                let floor = stored.floor.shifted_db(delta)?;
                 Some(StoredNoiseFloor {
-                    floor: stored.floor.shifted_db(delta),
+                    floor,
                     context,
+                    rescaled_from_gain_db: stored
+                        .rescaled_from_gain_db
+                        .or(Some(stored.context.path.preamp_gain_db)),
                 })
             });
             if let Some(floor) = rescaled {
@@ -2272,7 +2292,11 @@ impl AutoEqApp {
             }
             Ok(floor) => match NoiseFloorContext::capture(self) {
                 Some(context) => {
-                    self.noise_floor = Some(StoredNoiseFloor { floor, context });
+                    self.noise_floor = Some(StoredNoiseFloor {
+                        floor,
+                        context,
+                        rescaled_from_gain_db: None,
+                    });
                 }
                 None => {
                     self.noise_floor_note =
@@ -2478,7 +2502,11 @@ impl AutoEqApp {
         };
         let level = floor.level_dbfs;
         let duration = floor.duration_s;
-        self.noise_floor = Some(StoredNoiseFloor { floor, context });
+        self.noise_floor = Some(StoredNoiseFloor {
+            floor,
+            context,
+            rescaled_from_gain_db: None,
+        });
         self.ok(format!(
             "Signal-off noise floor captured: {level:.1} dBFS over {duration:.1} s. Measurements \
              with the same path and preamp will show worst-band and median SNR."
@@ -2517,10 +2545,19 @@ impl AutoEqApp {
             }
             None => {}
         }
-        if let Err(e) = measurement::apply_signal_to_noise(result, &stored.floor) {
-            self.noise_floor_note = Some(format!(
-                "SNR not measured: the saved noise floor could not be compared ({e})."
-            ));
+        match measurement::apply_signal_to_noise(result, &stored.floor) {
+            Ok(_) => {
+                if let Some(from_gain_db) = stored.rescaled_from_gain_db {
+                    let to_gain_db = self.input_gain.unwrap_or(from_gain_db);
+                    result.quality.noise_floor_note =
+                        Some(rescaled_floor_note(from_gain_db, to_gain_db));
+                }
+            }
+            Err(e) => {
+                self.noise_floor_note = Some(format!(
+                    "SNR not measured: the saved noise floor could not be compared ({e})."
+                ));
+            }
         }
     }
 
@@ -6487,6 +6524,11 @@ mod tests {
             (rescaled.floor.level_dbfs - (level_before + 3.0)).abs() < 1e-9,
             "the floor follows the preamp gain"
         );
+        assert_eq!(
+            rescaled.rescaled_from_gain_db,
+            Some(-10.0),
+            "the measurement records the gain the floor was captured at"
+        );
         let sent: Vec<_> = commands.try_iter().collect();
         assert!(
             !sent
@@ -6494,6 +6536,98 @@ mod tests {
                 .any(|command| matches!(command, WingCommand::StopOscillator(_))),
             "the test tone must keep running across a gain change"
         );
+    }
+
+    #[test]
+    fn a_floor_that_would_clip_at_the_new_gain_is_captured_fresh() {
+        let (wing, commands) = WingService::recording();
+        let mut app = test_app_with_wing(wing);
+        app.settings.measurement_source = MeasurementSource::WingNetwork;
+        app.rta_frame = Some(rta_band_frame(1));
+        app.rta_last_seen = Some(Instant::now());
+        app.begin_auto_tune();
+        let run_id = app.auto_run.as_ref().expect("automatic run").id;
+        let previous = OscillatorState {
+            index: 1,
+            mode: "PINK".into(),
+            frequency_hz: 1_000.0,
+            level_db: -20.0,
+            muted: true,
+            channel_mode: "MAIN".into(),
+        };
+        app.on_wing_event(WingEvent::AutoPrepared {
+            run_id,
+            result: Ok((measurement_rta(), measurement_rta(), -10.0, previous)),
+        });
+        app.rta_frame = Some(floor_rta_frame(1));
+        app.rta_last_seen = Some(Instant::now());
+        for seq in 1..=50u64 {
+            app.on_rta_frame(floor_rta_frame(seq));
+            if !matches!(app.measure_state, MeasureState::PreFloorCapturing { .. }) {
+                break;
+            }
+        }
+        // A floor this hot would cross full scale once the preamp is raised.
+        app.noise_floor
+            .as_mut()
+            .expect("the opening floor is stored")
+            .floor
+            .level_dbfs = -1.0;
+        let _: Vec<_> = commands.try_iter().collect();
+
+        app.input_gain = Some(-7.0);
+        app.begin_pre_measurement_floor();
+
+        assert!(
+            matches!(app.measure_state, MeasureState::PreFloorCapturing { .. }),
+            "a rescaled floor must not exceed what the console can measure"
+        );
+        let sent: Vec<_> = commands.try_iter().collect();
+        assert!(
+            sent.iter()
+                .any(|command| matches!(command, WingCommand::StopOscillator(_))),
+            "the clipping floor falls back to a fresh signal-off capture"
+        );
+    }
+
+    #[test]
+    fn a_rescaled_floor_note_reaches_the_measurement_quality() {
+        let mut app = test_app();
+        capture_floor(&mut app);
+        capture_usb_position(&mut app);
+        let mut result = app
+            .measurement
+            .as_ref()
+            .expect("the position was measured")
+            .clone();
+        result.quality.noise_floor_note = None;
+        let gain = app.input_gain.expect("the preamp gain is known");
+        app.noise_floor
+            .as_mut()
+            .expect("the floor is stored")
+            .rescaled_from_gain_db = Some(gain - 3.0);
+
+        app.apply_noise_floor(&mut result);
+
+        let note = result
+            .quality
+            .noise_floor_note
+            .clone()
+            .expect("the carried floor is recorded on the measurement");
+        assert!(note.contains("rescaled from"), "{note}");
+        let json = serde_json::to_string(&result.quality).expect("quality serialises");
+        assert!(
+            json.contains("noise_floor_note"),
+            "the saved measurement carries the note: {json}"
+        );
+    }
+
+    #[test]
+    fn a_rescaled_floor_note_names_both_gains() {
+        let note = rescaled_floor_note(-10.0, -7.0);
+        assert!(note.contains("-10.0 dB"), "{note}");
+        assert!(note.contains("-7.0 dB"), "{note}");
+        assert!(note.contains("+3.0 dB"), "{note}");
     }
 
     #[test]
