@@ -610,13 +610,38 @@ pub(crate) fn stat(ui: &mut egui::Ui, label: &str, value: String) {
         });
 }
 
+/// “ · dBA −38.0 · dBC −24.0” for a capture that carries weighted levels, and
+/// nothing for an older record that predates them.
+pub(crate) fn weighted_level_suffix(quality: &QualityReport) -> String {
+    match (quality.level_dba_dbfs, quality.level_dbc_dbfs) {
+        (Some(a), Some(c)) => format!(" · dBA {a:.1} · dBC {c:.1}"),
+        (Some(a), None) => format!(" · dBA {a:.1}"),
+        (None, Some(c)) => format!(" · dBC {c:.1}"),
+        (None, None) => String::new(),
+    }
+}
+
 pub(crate) fn quality_table(ui: &mut egui::Ui, quality: &QualityReport) {
     egui::Grid::new("quality_table")
         .num_columns(2)
         .spacing([18.0, 4.0])
         .show(ui, |ui| {
             for (key, value) in [
-                ("Level", format!("{:.1} dBFS", quality.level_dbfs)),
+                ("Level (Z)", format!("{:.1} dBFS", quality.level_dbfs)),
+                (
+                    "Level (A)",
+                    quality
+                        .level_dba_dbfs
+                        .map(|level| format!("{level:.1} dBFS"))
+                        .unwrap_or_else(|| "not measured".into()),
+                ),
+                (
+                    "Level (C)",
+                    quality
+                        .level_dbc_dbfs
+                        .map(|level| format!("{level:.1} dBFS"))
+                        .unwrap_or_else(|| "not measured".into()),
+                ),
                 ("Peak", format!("{:.3}", quality.peak)),
                 ("Stability", format!("{:.2} dB", quality.stability_db)),
                 (

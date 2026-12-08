@@ -17,7 +17,7 @@ pub use analyzer::{
 pub use bands::{hires_freq, BandLayout, HIRES_POINTS, THIRD_OCTAVE_CENTERS, THIRD_OCTAVE_LABELS};
 pub use devices::{default_input_id, input_devices, InputDeviceInfo};
 pub use engine::{AudioEngine, EngineConfig, EngineStatus};
-pub use weighting::{a_weight_db, b_weight_db, c_weight_db, Weighting};
+pub use weighting::{a_weight_db, b_weight_db, c_weight_db, weighted_band_offset_db, Weighting};
 
 #[derive(Debug, thiserror::Error)]
 pub enum AudioError {

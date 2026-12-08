@@ -89,9 +89,14 @@ do not leave a write unattended.
   that actually change are written; every band and the output trim are read back
   afterwards.
 - **Stereo center match.** With the speaker-pair workflow on, the app pans the
-  oscillator-fed channels left and right, measures level and response at the
-  center seat, and proposes one per-side GEQ output trim: lower the louder
-  speaker (recommended, no added headroom) or raise the quieter one. The trim is
+  oscillator-fed channels left and right and measures level and response at the
+  center seat. Before the tone starts it captures a second of signal-off room
+  noise through the same input, preamp and RTA; that floor is removed from both
+  sides, so the difference it plans a trim from is the signal the microphone
+  actually picked up from each speaker, and a side that does not clear the floor
+  by the measurement block threshold is refused rather than trimmed. It then
+  proposes one per-side GEQ output trim: lower the louder speaker (recommended,
+  no added headroom) or raise the quieter one. The trim is
   written only after confirmation and a snapshot, then both sides are measured
   again to confirm level and response match. The confirmation only passes when
   both sweeps used the same RTA input, oscillator routing, FX slot, destination

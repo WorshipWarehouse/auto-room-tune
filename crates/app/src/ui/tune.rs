@@ -186,9 +186,10 @@ impl AutoEqApp {
             ui.separator();
             ui.label(
                 RichText::new(format!(
-                    "{:.1} s · {:.0} dBFS · stability {:.2} dB",
+                    "{:.1} s · {:.0} dBFS{} · stability {:.2} dB",
                     measurement.duration_s,
                     measurement.quality.level_dbfs,
+                    weighted_level_suffix(&measurement.quality),
                     measurement.quality.stability_db
                 ))
                 .size(11.0)

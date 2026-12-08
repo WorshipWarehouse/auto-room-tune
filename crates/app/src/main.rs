@@ -3009,6 +3009,7 @@ impl AutoEqApp {
                 let confirming = self.center_match.awaiting_confirmation;
                 match result {
                     Ok(balance) => {
+                        let balance = *balance;
                         // The worker restored the console RTA in its cleanup.
                         self.center_rta_before = None;
                         self.center_gain_before = None;
@@ -3083,8 +3084,19 @@ impl AutoEqApp {
                             .input_gain_db
                             .map(|gain| format!(" Mic preamp: {gain:+.1} dB."))
                             .unwrap_or_default();
+                        let noise_note = match (
+                            balance.noise_floor_db,
+                            balance.left_snr_db,
+                            balance.right_snr_db,
+                        ) {
+                            (Some(floor), Some(left), Some(right)) => format!(
+                                " Room noise {floor:.1} dBFS; left sits {left:.1} dB above it and \
+                                 right {right:.1} dB, so the difference is noise-corrected."
+                            ),
+                            _ => String::new(),
+                        };
                         self.balance_result = Some(balance);
-                        self.ok(format!("{message}{gain_note}"));
+                        self.ok(format!("{message}{gain_note}{noise_note}"));
                     }
                     Err(e) => {
                         if confirming {
@@ -3193,8 +3205,8 @@ impl AutoEqApp {
                     self.wing.send(WingCommand::EnableWrites(false));
                     return;
                 }
-                self.geq_current = Some(geq.clone());
-                self.measurement_geq = Some(geq);
+                self.geq_current = Some((*geq).clone());
+                self.measurement_geq = Some(*geq);
                 self.geq_slot = Some(slot);
                 self.routed_channels = routed_channels;
                 self.osc_started = false; // the floor starts it
@@ -5254,6 +5266,12 @@ fn rta_spectrum_frame(
         .map(|f| response.gain_at(f))
         .collect::<Vec<_>>();
     let bands = std::array::from_fn(|i| response.gain_at(THIRD_OCTAVE_CENTERS[i]));
+    // The console reports one broadband level whatever the weighting, so the A
+    // and C readings are that level plus each weighting's offset across these
+    // bands. Without the offset the conversion would label one number as A, C
+    // and Z, and every dBA/dBC reading would simply repeat the Z level.
+    let a_offset = audio_engine::weighted_band_offset_db(&frame.bands_db, Weighting::A);
+    let c_offset = audio_engine::weighted_band_offset_db(&frame.bands_db, Weighting::C);
     Some(SpectrumFrame {
         sample_rate: 48_000,
         fft_size: 16_384,
@@ -5263,7 +5281,12 @@ fn rta_spectrum_frame(
         peaks_db: None,
         hires_db: hires.clone(),
         hires_instant_db: hires,
-        broadband: [frame.input_db; 4],
+        broadband: [
+            a_offset.map_or(f64::NAN, |offset| frame.input_db + offset),
+            frame.input_db,
+            c_offset.map_or(f64::NAN, |offset| frame.input_db + offset),
+            frame.input_db,
+        ],
         peak: 10f64.powf(frame.input_db / 20.0),
         rms: 10f64.powf(frame.input_db / 20.0),
         clipped: frame.input_db >= WING_RTA_CLIP_CEILING_DB,
@@ -5417,6 +5440,13 @@ mod tests {
             main_balance_db: 0.0,
             left_bands_db: Vec::new(),
             right_bands_db: Vec::new(),
+            left_dba_db: None,
+            left_dbc_db: None,
+            right_dba_db: None,
+            right_dbc_db: None,
+            noise_floor_db: None,
+            left_snr_db: None,
+            right_snr_db: None,
             left_geq: None,
             right_geq: None,
             left_binding: None,
@@ -5725,7 +5755,16 @@ mod tests {
         assert_eq!(spectrum.hires_db.len(), hires_frequencies().len());
         assert!(spectrum.bands_db.iter().all(|db| db.is_finite()));
         assert!(spectrum.hires_db.iter().all(|db| db.is_finite()));
-        assert!((spectrum.broadband[0] + 24.0).abs() < 1e-9);
+        // A and C are the console's broadband level plus each weighting's
+        // offset across these bands; only B and Z are the raw level. The offset
+        // may be negative or positive depending on where the energy sits, but
+        // it must not simply repeat the level.
+        assert!((spectrum.broadband[1] + 24.0).abs() < 1e-9);
+        assert!((spectrum.broadband[3] + 24.0).abs() < 1e-9);
+        assert!(spectrum.broadband[0].is_finite());
+        assert!(spectrum.broadband[2].is_finite());
+        assert!((spectrum.broadband[0] - spectrum.broadband[3]).abs() > 1e-6);
+        assert!((spectrum.broadband[2] - spectrum.broadband[3]).abs() > 1e-6);
         assert!(!spectrum.clipped);
     }
 
@@ -5896,7 +5935,7 @@ mod tests {
     fn measurement_prepared(rta: Option<RtaConfig>) -> WingEvent {
         WingEvent::MeasurementPrepared {
             slot: 2,
-            geq: GeqState::default(),
+            geq: Box::new(GeqState::default()),
             oscillator: OscillatorState {
                 index: 1,
                 mode: "PINK".into(),
@@ -6453,7 +6492,7 @@ mod tests {
         assert!(matches!(app.measure_state, MeasureState::Starting));
         app.on_wing_event(WingEvent::MeasurementPrepared {
             slot: 2,
-            geq: GeqState::default(),
+            geq: Box::new(GeqState::default()),
             oscillator: OscillatorState {
                 index: 1,
                 mode: "PINK".into(),

@@ -12,6 +12,7 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
+use audio_engine::{weighted_band_offset_db, Weighting};
 use geq::GeqState;
 use storage::PairSide;
 use wing_controller::{
@@ -39,6 +40,22 @@ pub struct BalanceResult {
     /// frequency response, not just their broadband level.
     pub left_bands_db: Vec<f64>,
     pub right_bands_db: Vec<f64>,
+    /// A- and C-weighted level of each side, from the same captured bands.
+    /// A-weighted level is how loud the side sounds; C-weighted level keeps
+    /// the low end flat. `None` when the capture carried no usable bands.
+    pub left_dba_db: Option<f64>,
+    pub left_dbc_db: Option<f64>,
+    pub right_dba_db: Option<f64>,
+    pub right_dbc_db: Option<f64>,
+    /// Signal-off broadband level of the room, captured through the same input,
+    /// preamp and RTA setup just before the tone starts. `None` when that
+    /// capture failed; the comparison then falls back to the raw levels.
+    pub noise_floor_db: Option<f64>,
+    /// How far each side's signal sat above that floor, with the noise power
+    /// removed. This is the signal the microphone actually picked up from that
+    /// speaker, so comparing the two is the volume difference between them.
+    pub left_snr_db: Option<f64>,
+    pub right_snr_db: Option<f64>,
     /// GEQ snapshots read after the sweep when the match is part of the
     /// stereo workflow. Their trims are the level controls this pass adjusts.
     pub left_geq: Option<GeqState>,
@@ -156,10 +173,7 @@ fn plan_for_side(
     let current_trim_db = state.trim_db;
     let new_trim_db = quantize_pair_trim(current_trim_db + delta_db);
     let actual_delta = new_trim_db - current_trim_db;
-    let before_level_db = match side {
-        PairSide::Left => result.left_db,
-        PairSide::Right => result.right_db,
-    };
+    let before_level_db = result.signal_level_db(side);
     PairTrimPlan {
         side,
         kind,
@@ -168,10 +182,10 @@ fn plan_for_side(
         new_trim_db,
         before_level_db,
         predicted_level_db: before_level_db + actual_delta,
-        target_level_db: match side {
-            PairSide::Left => result.right_db,
-            PairSide::Right => result.left_db,
-        },
+        target_level_db: result.signal_level_db(match side {
+            PairSide::Left => PairSide::Right,
+            PairSide::Right => PairSide::Left,
+        }),
         slot: binding.slot,
         destination: binding.destination,
         point: binding.point,
@@ -268,8 +282,28 @@ pub fn pair_trim_plans(
 }
 
 impl BalanceResult {
+    /// Broadband level of one side with the room noise removed. Falls back to
+    /// the measured level when no floor was captured, so an old result still
+    /// compares the way it did before.
+    pub fn signal_level_db(&self, side: PairSide) -> f64 {
+        let (level, snr) = match side {
+            PairSide::Left => (self.left_db, self.left_snr_db),
+            PairSide::Right => (self.right_db, self.right_snr_db),
+        };
+        match (self.noise_floor_db, snr) {
+            (Some(floor), Some(snr)) => floor + snr,
+            _ => level,
+        }
+    }
+
+    /// True when both sides were measured against a floor, i.e. the difference
+    /// below is a signal difference rather than a raw level difference.
+    pub fn noise_removed(&self) -> bool {
+        self.noise_floor_db.is_some() && self.left_snr_db.is_some() && self.right_snr_db.is_some()
+    }
+
     pub fn difference_db(&self) -> f64 {
-        self.right_db - self.left_db
+        self.signal_level_db(PairSide::Right) - self.signal_level_db(PairSide::Left)
     }
 
     /// Compare the two sides over the speech/music band. The WING's 120 raw
@@ -631,7 +665,9 @@ pub enum WingEvent {
     /// the app drop its reconnect copy; false keeps it for recovery.
     BalanceRtaRestored(bool),
     BalanceGainRestored(bool),
-    BalanceMeasured(Result<BalanceResult, String>),
+    /// Boxed because the result carries both spectra, the GEQ snapshots and
+    /// the noise readings, and every other event is much smaller.
+    BalanceMeasured(Result<Box<BalanceResult>, String>),
     GeqTrimApplied {
         side: PairSide,
         result: Result<GeqState, String>,
@@ -640,7 +676,10 @@ pub enum WingEvent {
     MainBalance(Result<f64, String>),
     MeasurementPrepared {
         slot: u8,
-        geq: GeqState,
+        /// Boxed: a GEQ snapshot is the largest payload in this enum, and the
+        /// event is sent while the console is isolated, so keeping the enum
+        /// small keeps every other event cheap to move.
+        geq: Box<GeqState>,
         oscillator: OscillatorState,
         routed_channels: Vec<u8>,
         rta_previous: Option<RtaConfig>,
@@ -758,6 +797,8 @@ mod tests {
     }
 
     fn balance(left: Vec<f64>, right: Vec<f64>) -> BalanceResult {
+        let (left_dba_db, left_dbc_db) = weighted_side_levels(-30.0, &left);
+        let (right_dba_db, right_dbc_db) = weighted_side_levels(-28.0, &right);
         BalanceResult {
             left_db: -30.0,
             right_db: -28.0,
@@ -765,6 +806,13 @@ mod tests {
             main_balance_db: 0.0,
             left_bands_db: left,
             right_bands_db: right,
+            left_dba_db,
+            left_dbc_db,
+            right_dba_db,
+            right_dbc_db,
+            noise_floor_db: None,
+            left_snr_db: None,
+            right_snr_db: None,
             left_geq: None,
             right_geq: None,
             left_binding: None,
@@ -809,6 +857,42 @@ mod tests {
             input_gain_db: Some(0.0),
             ..balance(vec![-60.0; 120], vec![-60.0; 120])
         }
+    }
+
+    #[test]
+    fn a_side_only_a_little_above_the_noise_has_a_corrected_level() {
+        // A measured level of exactly twice the floor power is 3.01 dB above
+        // it, and the signal power left after removing the floor is the floor
+        // itself, so the noise-removed level equals the floor.
+        let level_db = -60.0 + 10.0 * 2f64.log10();
+        let snr = signal_to_noise_db(level_db, -60.0).expect("level above floor");
+        assert!(snr.abs() < 1e-9, "SNR reads {snr}");
+        assert!(((-60.0 + snr) + 60.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn removing_the_floor_widens_a_small_difference() {
+        // -57 and -56 dBFS over a -60 dBFS floor: total powers are 2 and 2.51
+        // times the floor, so the signal powers are 1 and 1.51 times it. The
+        // true level difference is 1.81 dB, larger than the 1 dB the raw
+        // levels show: the floor hid part of the gap.
+        let left = signal_to_noise_db(-57.0, -60.0).expect("left above floor");
+        let right = signal_to_noise_db(-56.0, -60.0).expect("right above floor");
+        let corrected = (right + -60.0) - (left + -60.0);
+        assert!(corrected > 1.7 && corrected < 1.95, "corrected {corrected}");
+    }
+
+    #[test]
+    fn a_signal_at_or_below_the_floor_has_no_ratio() {
+        assert_eq!(signal_to_noise_db(-60.0, -60.0), None);
+        assert_eq!(signal_to_noise_db(-65.0, -60.0), None);
+    }
+
+    #[test]
+    fn a_side_below_the_snr_block_is_refused() {
+        assert!(validate_side_snr("left", Some(3.0)).is_err());
+        assert!(validate_side_snr("left", None).is_err());
+        assert!(validate_side_snr("left", Some(measurement::SNR_BLOCK_DB + 0.1)).is_ok());
     }
 
     #[test]
@@ -1444,7 +1528,7 @@ fn run(commands: Receiver<WingCommand>, events: Sender<WingEvent>, cancel: Arc<A
                     rta_channel,
                     &events,
                 );
-                let _ = events.send(WingEvent::BalanceMeasured(result));
+                let _ = events.send(WingEvent::BalanceMeasured(result.map(Box::new)));
             }
             WingCommand::SetGeqTrim {
                 side,
@@ -1537,7 +1621,7 @@ fn run(commands: Receiver<WingCommand>, events: Sender<WingEvent>, cancel: Arc<A
                         }
                         let _ = events.send(WingEvent::MeasurementPrepared {
                             slot,
-                            geq,
+                            geq: Box::new(geq),
                             oscillator: state,
                             routed_channels: routed,
                             rta_previous,
@@ -1998,11 +2082,12 @@ fn run_balance(
                 oscillator.level_db,
             )
             .map_err(err)?;
-        controller.start_oscillator(oscillator.index).map_err(err)?;
 
         // The reference-mic preamp is part of the measurement setup. A
         // confirmation must use exactly the baseline gain; a baseline sweep may
         // normalize it once when both sides are outside the healthy window.
+        // This runs before the tone starts, so the write needs no oscillator
+        // stop/start and the floor below is captured at the sweep's gain.
         let mut input_gain = controller.read_input_gain(input_channel).map_err(err)?;
         gain_before = Some(input_gain);
         let _ = events.send(WingEvent::BalanceGainPrepared {
@@ -2013,11 +2098,33 @@ fn run_balance(
             // when the request differs only by the console's own quantization.
             if (input_gain - expected).abs() > INPUT_GAIN_TOLERANCE_DB {
                 gain_touched = true;
-                input_gain =
-                    set_input_gain_safely(controller, oscillator, input_channel, expected)?;
+                input_gain = controller
+                    .set_input_gain(input_channel, expected)
+                    .map_err(err)?;
+                std::thread::sleep(Duration::from_millis(250));
                 let _ = events.send(WingEvent::InputGain(Ok(input_gain)));
             }
         }
+
+        // The app only verifies that the *other* oscillator is muted. If this
+        // one was left live on the console, silence it and let the RTA fall
+        // before capturing a floor that must be signal-off.
+        if controller
+            .read_oscillator(oscillator.index)
+            .map(|state| !state.muted)
+            .unwrap_or(false)
+        {
+            controller.stop_oscillator(oscillator.index).map_err(err)?;
+            std::thread::sleep(Duration::from_millis(600));
+        }
+
+        // The room's own noise through exactly this input, preamp and RTA
+        // setup, captured before the test tone exists so no meter decay can
+        // leak into it. A failed floor is reported as “not measured” and the
+        // comparison falls back to the raw levels instead of inventing one.
+        let floor_gain_db = input_gain;
+        let noise_floor = average_wing_side(controller, 1.0, cancel, rta_channel).ok();
+        controller.start_oscillator(oscillator.index).map_err(err)?;
 
         let mut final_captures = None;
         for attempt in 0..4 {
@@ -2068,6 +2175,22 @@ fn run_balance(
             );
         }
         input_gain = gain_after;
+
+        // The preamp sits ahead of the console RTA, so a gain change moves the
+        // floor by exactly the same number of decibels as the signal. Reference
+        // the floor to the gain the sweep actually ended on.
+        let gain_delta = input_gain - floor_gain_db;
+        let noise_floor_db = noise_floor
+            .as_ref()
+            .map(|floor| floor.level_db + gain_delta);
+        let left_snr_db = noise_floor_db.and_then(|floor| signal_to_noise_db(left.level_db, floor));
+        let right_snr_db =
+            noise_floor_db.and_then(|floor| signal_to_noise_db(right.level_db, floor));
+        if noise_floor_db.is_some() {
+            validate_side_snr("left", left_snr_db)?;
+            validate_side_snr("right", right_snr_db)?;
+        }
+
         let main_balance_db = controller.read_main_balance().map_err(err)?;
         // A side GEQ edit during the sweep would make the level comparison
         // describe two different signal paths. Read both effects before and
@@ -2120,13 +2243,22 @@ fn run_balance(
                     .into(),
             );
         }
+        let (left_dba_db, left_dbc_db) = weighted_side_levels(left.level_db, &left.bands_db);
+        let (right_dba_db, right_dbc_db) = weighted_side_levels(right.level_db, &right.bands_db);
         Ok(BalanceResult {
+            noise_floor_db,
+            left_snr_db,
+            right_snr_db,
             left_db: left.level_db,
             right_db: right.level_db,
             channels: channels.to_vec(),
             main_balance_db,
             left_bands_db: left.bands_db,
             right_bands_db: right.bands_db,
+            left_dba_db,
+            left_dbc_db,
+            right_dba_db,
+            right_dbc_db,
             left_geq,
             right_geq,
             left_binding,
@@ -2222,6 +2354,47 @@ fn validate_side_level(level_db: f64, spread_db: f64) -> Result<(), String> {
         ));
     }
     Ok(())
+}
+
+/// A- and C-weighted level for one measured side, referenced to the same
+/// broadband level the pair comparison uses, so all three readings share a
+/// scale and the dBA/dBC gap is a weighting difference rather than a
+/// band-sum artefact.
+fn weighted_side_levels(level_db: f64, bands_db: &[f64]) -> (Option<f64>, Option<f64>) {
+    let weighted =
+        |weighting| weighted_band_offset_db(bands_db, weighting).map(|offset| level_db + offset);
+    (weighted(Weighting::A), weighted(Weighting::C))
+}
+
+/// Signal-to-noise ratio of one averaged side against a signal-off floor.
+/// The side's level is signal plus noise, so the noise power is removed before
+/// the ratio is taken; a plain subtraction would overstate a quiet signal by up
+/// to 3 dB.
+pub fn signal_to_noise_db(level_db: f64, floor_db: f64) -> Option<f64> {
+    if !level_db.is_finite() || !floor_db.is_finite() || floor_db >= level_db {
+        return None;
+    }
+    let signal_power = 10f64.powf(level_db / 10.0) - 10f64.powf(floor_db / 10.0);
+    (signal_power > 0.0).then(|| 10.0 * signal_power.log10() - floor_db)
+}
+
+/// A side that barely clears the room noise cannot decide a level trim: the
+/// noise flattens the difference and the suggested trim would be too small.
+/// The threshold is the same one the room measurement uses to block a
+/// correction.
+fn validate_side_snr(side: &str, snr_db: Option<f64>) -> Result<(), String> {
+    match snr_db {
+        Some(snr) if snr >= measurement::SNR_BLOCK_DB => Ok(()),
+        Some(snr) => Err(format!(
+            "the {side} speaker is only {snr:.1} dB above the room noise (need at least \
+             {:.0} dB); raise the test noise at the console and measure both sides again",
+            measurement::SNR_BLOCK_DB
+        )),
+        None => Err(format!(
+            "the {side} speaker did not rise above the room noise; the level difference \
+             cannot be measured"
+        )),
+    }
 }
 
 fn rta_frame_channel_matches(frame_channel: u8, expected: Option<u8>) -> bool {

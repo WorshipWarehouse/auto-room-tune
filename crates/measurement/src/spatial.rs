@@ -181,6 +181,16 @@ pub fn average_positions(
         .map(|position| position.quality.level_dbfs)
         .sum::<f64>()
         / count;
+    quality.level_dba_dbfs = mean_measured(
+        positions
+            .iter()
+            .filter_map(|position| position.quality.level_dba_dbfs),
+    );
+    quality.level_dbc_dbfs = mean_measured(
+        positions
+            .iter()
+            .filter_map(|position| position.quality.level_dbc_dbfs),
+    );
     quality.peak = positions
         .iter()
         .map(|position| position.quality.peak)
@@ -265,6 +275,13 @@ pub fn average_positions(
             .unwrap_or(first.captured_epoch_s),
         calibration: first.calibration.clone(),
     })
+}
+
+/// Average the positions that actually hold a reading. A set where no position
+/// carries one stays “not measured” instead of becoming zero.
+fn mean_measured(values: impl Iterator<Item = f64>) -> Option<f64> {
+    let values: Vec<f64> = values.filter(|value| value.is_finite()).collect();
+    (!values.is_empty()).then(|| values.iter().sum::<f64>() / values.len() as f64)
 }
 
 #[cfg(test)]
