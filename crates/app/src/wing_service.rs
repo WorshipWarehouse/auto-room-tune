@@ -17,7 +17,7 @@ use storage::PairSide;
 use wing_controller::{
     ConsoleIdentity, Destination, DiscoveredConsole, GeqSlot, GeqWriteReceipt, InsertInfo,
     InsertPoint, IsolationSnapshot, LibwingTransport, OscillatorState, RtaConfig, RtaFrame,
-    StripInfo, WingController, WingError,
+    StripInfo, WingController, WingError, WingTransport,
 };
 
 #[derive(Clone, Debug)]
@@ -483,8 +483,14 @@ pub enum WingCommand {
     },
     PrepareAuto {
         run_id: u64,
+        slot: u8,
+        point: InsertPoint,
         rta_channel: u8,
         oscillator: OscillatorConfig,
+        /// The GEQ target. The worker verifies it, then isolates it (mutes every
+        /// other input and output) before the run's opening signal-off floor,
+        /// so that floor is captured under the same conditions as the passes.
+        destination: Destination,
     },
     RunBalance {
         channels: Vec<u8>,
@@ -1027,6 +1033,100 @@ mod tests {
     fn response_match_needs_spectra() {
         assert!(balance(Vec::new(), Vec::new()).response_match().is_none());
     }
+
+    #[test]
+    fn preparing_an_automatic_run_configures_the_oscillator_without_starting_it() {
+        use wing_controller::mock::MockTransport;
+
+        let transport = MockTransport::standard();
+        let mute = transport.node_id("/io/in/OSC/1/mute").expect("mute node");
+        let mut controller = WingController::new(transport);
+        controller.set_writes_enabled(true);
+        controller
+            .set_oscillator_muted(2, true)
+            .expect("the unused oscillator is muted");
+        let oscillator = OscillatorConfig {
+            index: 1,
+            mode: "PINK".into(),
+            frequency_hz: 1_000.0,
+            level_db: -20.0,
+        };
+        let mut isolation = None;
+        prepare_auto(
+            &mut controller,
+            2,
+            InsertPoint::Post,
+            1,
+            &oscillator,
+            Destination::new(wing_controller::StripKind::Bus, 1),
+            &mut isolation,
+        )
+        .expect("prepare the automatic run");
+
+        assert!(
+            isolation.is_some(),
+            "the console is isolated before the signal-off floor"
+        );
+        let started = controller
+            .transport_mut()
+            .writes
+            .iter()
+            .any(|(id, _)| *id == mute);
+        assert!(
+            !started,
+            "the automatic prepare must not unmute the test oscillator: the floor comes first"
+        );
+    }
+
+    #[test]
+    fn preparing_a_measurement_configures_the_oscillator_without_starting_it() {
+        use wing_controller::mock::MockTransport;
+
+        let transport = MockTransport::standard();
+        let mute = transport.node_id("/io/in/OSC/1/mute").expect("mute node");
+        let mut controller = WingController::new(transport);
+        controller.set_writes_enabled(true);
+        controller
+            .set_oscillator_muted(2, true)
+            .expect("the unused oscillator is muted");
+        let destination = Destination::new(wing_controller::StripKind::Bus, 1);
+        let expected = controller
+            .read_geq_at(2, destination)
+            .expect("read the GEQ on the bus insert");
+        let oscillator = OscillatorConfig {
+            index: 1,
+            mode: "PINK".into(),
+            frequency_hz: 1_000.0,
+            level_db: -20.0,
+        };
+        let mut isolation = None;
+        prepare_measurement(
+            &mut controller,
+            2,
+            &expected,
+            destination,
+            InsertPoint::Post,
+            &oscillator,
+            None,
+            1,
+            &mut isolation,
+        )
+        .expect("prepare the measurement");
+
+        assert!(
+            isolation.is_some(),
+            "the console is isolated before the signal-off floor"
+        );
+        let started = controller
+            .transport_mut()
+            .writes
+            .iter()
+            .any(|(id, _)| *id == mute);
+        assert!(
+            !started,
+            "the prepare step must not unmute the test oscillator: the floor comes first"
+        );
+    }
 }
 
 impl Drop for WingService {
@@ -1041,8 +1141,8 @@ fn err(e: WingError) -> String {
 
 /// The app drives one oscillator. Any other live oscillator sums into the same
 /// PA feed and corrupts a room measurement, so refuse before starting.
-fn ensure_other_oscillator_muted(
-    controller: &mut WingController<LibwingTransport>,
+fn ensure_other_oscillator_muted<T: WingTransport>(
+    controller: &mut WingController<T>,
     in_use: u8,
 ) -> Result<(), String> {
     for index in [1u8, 2] {
@@ -1301,51 +1401,21 @@ fn run(commands: Receiver<WingCommand>, events: Sender<WingEvent>, cancel: Arc<A
             }
             WingCommand::PrepareAuto {
                 run_id,
+                slot,
+                point,
                 rta_channel,
                 oscillator,
+                destination,
             } => {
-                let mut previous: Option<RtaConfig> = None;
-                let mut previous_oscillator: Option<OscillatorState> = None;
-                let result = (|| {
-                    ensure_other_oscillator_muted(&mut controller, oscillator.index)?;
-                    previous = Some(
-                        controller
-                            .configure_rta_measurement(rta_channel)
-                            .map_err(err)?,
-                    );
-                    let measurement = controller.read_rta_config().map_err(err)?;
-                    let gain = controller.read_input_gain(rta_channel).map_err(err)?;
-                    // Capture the selected oscillator before changing its mode,
-                    // frequency or level. Stop only restores the level today;
-                    // the audit correctly requires the whole settings snapshot.
-                    let prior = controller.read_oscillator(oscillator.index).map_err(err)?;
-                    previous_oscillator = Some(prior.clone());
-                    controller
-                        .configure_oscillator(
-                            oscillator.index,
-                            &oscillator.mode,
-                            oscillator.frequency_hz,
-                            oscillator.level_db,
-                        )
-                        .map_err(err)?;
-                    controller.start_oscillator(oscillator.index).map_err(err)?;
-                    Ok((previous.clone().unwrap(), measurement, gain, prior))
-                })();
-                if result.is_err() {
-                    let _ = controller.stop_oscillator(oscillator.index);
-                    if let Some(prior) = previous_oscillator {
-                        let _ = controller.configure_oscillator(
-                            prior.index,
-                            &prior.mode,
-                            prior.frequency_hz,
-                            prior.level_db,
-                        );
-                        let _ = controller.stop_oscillator(prior.index);
-                    }
-                    if let Some(config) = previous {
-                        let _ = controller.restore_rta_config(&config);
-                    }
-                }
+                let result = prepare_auto(
+                    &mut controller,
+                    slot,
+                    point,
+                    rta_channel,
+                    &oscillator,
+                    destination,
+                    &mut isolation,
+                );
                 if let Ok((previous, _, _, _)) = &result {
                     prepared_rta_previous = Some(previous.clone());
                 }
@@ -1539,9 +1609,119 @@ fn run(commands: Receiver<WingCommand>, events: Sender<WingEvent>, cancel: Arc<A
     }
 }
 
+/// Mute every other console input and output strip for `destination`, keeping
+/// the reference mic, the oscillator feed and the target live. An isolation for
+/// the same target is kept: re-snapshotting would record our own mutes as the
+/// "original" state and fail to restore them. Automatic runs reuse the opening
+/// isolation for every pass, so the first floor and the measurements see the
+/// same console conditions.
+fn isolate_for_target<T: WingTransport>(
+    controller: &mut WingController<T>,
+    destination: Destination,
+    input_channel: u8,
+    routed: &[u8],
+    isolation: &mut Option<IsolationSnapshot>,
+) -> Result<(), String> {
+    if isolation.as_ref().map(|snapshot| snapshot.target) == Some(destination) {
+        return Ok(());
+    }
+    if let Some(previous) = isolation.take() {
+        controller.restore_strip_mutes(&previous).map_err(err)?;
+    }
+    match controller.isolate_for_measurement(destination, input_channel, routed) {
+        Ok(snapshot) => {
+            *isolation = Some(snapshot);
+            Ok(())
+        }
+        Err(e) => Err(format!(
+            "could not mute the other console channels: {}",
+            err(e)
+        )),
+    }
+}
+
+/// Point the RTA at the measurement input, verify and isolate the target, read
+/// the preamp and configure the oscillator for an automatic run. The oscillator
+/// is only configured: the run's opening signal-off floor is captured before any
+/// tone exists.
+#[allow(clippy::too_many_arguments)]
+fn prepare_auto<T: WingTransport>(
+    controller: &mut WingController<T>,
+    slot: u8,
+    point: InsertPoint,
+    rta_channel: u8,
+    oscillator: &OscillatorConfig,
+    destination: Destination,
+    isolation: &mut Option<IsolationSnapshot>,
+) -> Result<(RtaConfig, RtaConfig, f64, OscillatorState), String> {
+    let mut previous: Option<RtaConfig> = None;
+    let mut previous_oscillator: Option<OscillatorState> = None;
+    let result = (|| {
+        ensure_other_oscillator_muted(controller, oscillator.index)?;
+        // Verify the insert before silencing the room: a GEQ changed on the
+        // console since Setup must not leave the PA muted for the gain phase.
+        controller
+            .verify_destination(destination, point, slot)
+            .map_err(err)?;
+        let routed = controller.oscillator_routed_channels().map_err(err)?;
+        if routed.is_empty() {
+            return Err(
+                "no console channel is fed by the oscillator. Route OSC to a channel feeding \
+                 the PA on the WING, then try again."
+                    .into(),
+            );
+        }
+        // The opening floor is stored before the tone, so the isolation has to
+        // be in place before that floor — not only when the first measurement
+        // is prepared.
+        isolate_for_target(controller, destination, rta_channel, &routed, isolation)?;
+        previous = Some(
+            controller
+                .configure_rta_measurement(rta_channel)
+                .map_err(err)?,
+        );
+        let measurement = controller.read_rta_config().map_err(err)?;
+        let gain = controller.read_input_gain(rta_channel).map_err(err)?;
+        // Capture the selected oscillator before changing its mode, frequency
+        // or level, so a stopped or failed run restores the whole state.
+        let prior = controller.read_oscillator(oscillator.index).map_err(err)?;
+        previous_oscillator = Some(prior.clone());
+        controller
+            .configure_oscillator(
+                oscillator.index,
+                &oscillator.mode,
+                oscillator.frequency_hz,
+                oscillator.level_db,
+            )
+            .map_err(err)?;
+        Ok((previous.clone().unwrap(), measurement, gain, prior))
+    })();
+    if result.is_err() {
+        // A failure after isolating must not leave the console muted: the app
+        // has no snapshot to restore because the prepare never succeeded.
+        if let Some(snapshot) = isolation.take() {
+            let _ = controller.restore_strip_mutes(&snapshot);
+        }
+        let _ = controller.stop_oscillator(oscillator.index);
+        if let Some(prior) = previous_oscillator {
+            let _ = controller.configure_oscillator(
+                prior.index,
+                &prior.mode,
+                prior.frequency_hz,
+                prior.level_db,
+            );
+            let _ = controller.stop_oscillator(prior.index);
+        }
+        if let Some(config) = previous {
+            let _ = controller.restore_rta_config(&config);
+        }
+    }
+    result
+}
+
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
-fn prepare_measurement(
-    controller: &mut WingController<LibwingTransport>,
+fn prepare_measurement<T: WingTransport>(
+    controller: &mut WingController<T>,
     slot: u8,
     expected: &GeqState,
     destination: Destination,
@@ -1584,26 +1764,8 @@ fn prepare_measurement(
                 .into(),
         );
     }
-    // Isolate the speaker under test before the test signal becomes audible:
-    // every other input channel and every other output strip is muted, while
-    // the reference mic, the oscillator feed and the target stay live. Automatic
-    // runs measure several passes, so an isolation for the same target is kept
-    // instead of being re-snapshotted (which would capture our own mutes as the
-    // "original" state and fail to restore them).
-    if isolation.as_ref().map(|s| s.target) != Some(destination) {
-        if let Some(previous) = isolation.take() {
-            controller.restore_strip_mutes(&previous).map_err(err)?;
-        }
-        match controller.isolate_for_measurement(destination, input_channel, &routed) {
-            Ok(snapshot) => *isolation = Some(snapshot),
-            Err(e) => {
-                return Err(format!(
-                    "could not mute the other console channels: {}",
-                    err(e)
-                ))
-            }
-        }
-    }
+    // Isolate the speaker under test before the test signal becomes audible.
+    isolate_for_target(controller, destination, input_channel, &routed, isolation)?;
     // Keep both the previous configuration (for restoration) and the one the
     // console actually holds after the verified writes. The latter is what the
     // app records as the measurement path for this position.
@@ -1636,17 +1798,19 @@ fn prepare_measurement(
             ));
         }
     };
-    let prepared = (|| -> Result<OscillatorState, String> {
-        controller
-            .configure_oscillator(
-                oscillator.index,
-                &oscillator.mode,
-                oscillator.frequency_hz,
-                oscillator.level_db,
-            )
-            .map_err(err)?;
-        controller.start_oscillator(oscillator.index).map_err(err)
-    })();
+    // Configure only. The capture opens with a signal-off noise floor, so
+    // starting the oscillator here would make the operator hear the test
+    // signal, then silence, then the floor — and the floor would include the
+    // room's decay from that burst. `start_signal_after_floor` starts the
+    // oscillator once the floor is stored.
+    let prepared = controller
+        .configure_oscillator(
+            oscillator.index,
+            &oscillator.mode,
+            oscillator.frequency_hz,
+            oscillator.level_db,
+        )
+        .map_err(err);
     match prepared {
         Ok(state) => Ok((
             current,
@@ -1657,6 +1821,8 @@ fn prepare_measurement(
             input_gain,
         )),
         Err(e) => {
+            // Defensive: this function configures the oscillator without
+            // starting it, so the stop only clears a leftover from elsewhere.
             let _ = controller.stop_oscillator(oscillator.index);
             // The RTA was already repointed at the measurement input. Put it
             // back before reporting the failure so a later attempt or an

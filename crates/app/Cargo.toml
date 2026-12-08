@@ -10,6 +10,11 @@ rust-version.workspace = true
 name = "wing-autoeq"
 path = "src/main.rs"
 
+[dev-dependencies]
+# `mock` exposes the fake console so the prepare steps can be tested
+# against recorded writes instead of hardware.
+wing-controller = { workspace = true, features = ["mock"] }
+
 [dependencies]
 audio-engine.workspace = true
 measurement.workspace = true

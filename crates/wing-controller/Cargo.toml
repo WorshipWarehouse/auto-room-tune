@@ -12,3 +12,7 @@ libwing.workspace = true
 serde.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
+
+[features]
+# Exposes MockTransport so other crates' tests can drive a fake console.
+mock = []

@@ -359,6 +359,28 @@ struct StoredNoiseFloor {
     context: NoiseFloorContext,
 }
 
+enum FloorMismatch {
+    UnknownGain,
+    Path(&'static str),
+}
+
+impl StoredNoiseFloor {
+    /// Why this floor cannot describe the current measurement path, or `None`
+    /// when it still matches it.
+    fn mismatch(&self, app: &AutoEqApp) -> Option<FloorMismatch> {
+        match NoiseFloorContext::capture(app) {
+            Some(context) => self.context.mismatch(&context).map(FloorMismatch::Path),
+            None => Some(FloorMismatch::UnknownGain),
+        }
+    }
+
+    /// True when this floor was captured through the path the next measurement
+    /// will use (same source, preamp, RTA, calibration and time base).
+    fn matches_path(&self, app: &AutoEqApp) -> bool {
+        self.mismatch(app).is_none()
+    }
+}
+
 fn next_measurement_gain(gain_db: f64) -> Option<f64> {
     (gain_db.is_finite() && gain_db < GAIN_MAX_DB).then(|| (gain_db + 3.0).min(GAIN_MAX_DB))
 }
@@ -2156,6 +2178,20 @@ impl AutoEqApp {
     /// preparation has already repointed the RTA and read the preamp, so the
     /// floor is captured through exactly the path the measurement will use.
     fn begin_pre_measurement_floor(&mut self) {
+        // An automatic run already captured its opening floor through this
+        // exact path (same preamp, RTA, calibration and time base). Reuse it
+        // instead of cutting the test tone again for a floor we already trust;
+        // a changed path or gain makes the context mismatch and falls through
+        // to a fresh capture.
+        let reusable = self.auto_active()
+            && self
+                .noise_floor
+                .as_ref()
+                .is_some_and(|floor| floor.matches_path(self));
+        if reusable {
+            self.start_signal_after_floor(true);
+            return;
+        }
         let session = NoiseFloorSession::new(
             self.measurement_config(),
             self.calibration
@@ -2168,7 +2204,7 @@ impl AutoEqApp {
             // report the missing SNR instead of failing the whole tune.
             self.noise_floor_note =
                 Some("SNR not measured: the noise floor could not start.".into());
-            self.start_signal_after_floor();
+            self.start_signal_after_floor(false);
             return;
         };
         self.noise_floor = None;
@@ -2188,8 +2224,9 @@ impl AutoEqApp {
         ));
     }
 
-    /// Store the pre-measurement floor and restart the oscillator that the
-    /// measurement preparation started. A failed or clipped floor never blocks
+    /// Store the pre-measurement floor and start the test signal. The
+    /// preparation configures the oscillator but never starts it, so this is
+    /// the first moment the tone exists. A failed or clipped floor never blocks
     /// the tune; it only leaves SNR unreported for this capture.
     fn finish_pre_measurement_floor(&mut self, session: NoiseFloorSession) {
         match session.finalize() {
@@ -2213,21 +2250,41 @@ impl AutoEqApp {
                 ));
             }
         }
-        self.start_signal_after_floor();
+        self.start_signal_after_floor(false);
     }
 
-    fn start_signal_after_floor(&mut self) {
+    fn start_signal_after_floor(&mut self, reused: bool) {
         let index = self.settings.oscillator_index;
         self.ensure_writes();
         self.wing.send(WingCommand::StartOscillator(index));
         self.wing.send(WingCommand::EnableWrites(false));
         self.osc_started = true;
-        self.measure_state = MeasureState::AwaitingSignal {
-            started: Instant::now(),
-            routed: self.routed_channels.clone(),
-            gain_steps: 0,
-        };
-        self.ok("Noise floor captured. Starting the test signal…");
+        // An automatic run opens with this floor: hand over to its gain phase
+        // rather than the manual wait-for-signal state, and let the later
+        // passes reuse the stored floor instead of cutting the tone again.
+        let auto_preparing = self.auto_active()
+            && self
+                .auto_run
+                .as_ref()
+                .map(|run| run.phase == auto_tune::AutoPhase::Preparing)
+                .unwrap_or(false);
+        if auto_preparing {
+            self.measure_state = MeasureState::Idle;
+            if let Some(run) = self.auto_run.as_mut() {
+                run.floor_stored();
+            }
+        } else {
+            self.measure_state = MeasureState::AwaitingSignal {
+                started: Instant::now(),
+                routed: self.routed_channels.clone(),
+                gain_steps: 0,
+            };
+        }
+        if reused {
+            self.ok("Noise floor still valid: the test signal keeps running.");
+        } else {
+            self.ok("Noise floor captured. Starting the test signal…");
+        }
     }
 
     /// Capture a short signal-off snapshot through the measurement path. The
@@ -2410,17 +2467,20 @@ impl AutoEqApp {
         let Some(stored) = self.noise_floor.clone() else {
             return;
         };
-        let Some(context) = NoiseFloorContext::capture(self) else {
-            self.noise_floor_note =
-                Some("SNR not measured: the reference-mic preamp gain is unknown.".into());
-            return;
-        };
-        if let Some(reason) = stored.context.mismatch(&context) {
-            self.noise_floor_note = Some(format!(
-                "SNR not measured: the saved noise floor is from a different setup because \
-                 {reason}. Capture a new signal-off floor for this path."
-            ));
-            return;
+        match stored.mismatch(self) {
+            Some(FloorMismatch::UnknownGain) => {
+                self.noise_floor_note =
+                    Some("SNR not measured: the reference-mic preamp gain is unknown.".into());
+                return;
+            }
+            Some(FloorMismatch::Path(reason)) => {
+                self.noise_floor_note = Some(format!(
+                    "SNR not measured: the saved noise floor is from a different setup because \
+                     {reason}. Capture a new signal-off floor for this path."
+                ));
+                return;
+            }
+            None => {}
         }
         if let Err(e) = measurement::apply_signal_to_noise(result, &stored.floor) {
             self.noise_floor_note = Some(format!(
@@ -2473,7 +2533,19 @@ impl AutoEqApp {
         if floor {
             self.restore_noise_floor_rta();
             self.wing.send(WingCommand::EnableWrites(false));
-            self.error(reason);
+            // A stalled opening floor must fail the automatic run with its own
+            // reason; otherwise the run waits in Preparing until the generic
+            // "did not prepare in time" timeout, which names the wrong step.
+            let auto_preparing = self
+                .auto_run
+                .as_ref()
+                .map(|run| run.phase == auto_tune::AutoPhase::Preparing)
+                .unwrap_or(false);
+            if auto_preparing {
+                self.auto_fail(reason);
+            } else {
+                self.error(reason);
+            }
             return;
         }
         if self.spatial_mode {
@@ -3053,7 +3125,7 @@ impl AutoEqApp {
                 self.measurement_geq = Some(geq);
                 self.geq_slot = Some(slot);
                 self.routed_channels = routed_channels;
-                self.osc_started = true;
+                self.osc_started = false; // the floor starts it
                 self.oscillator = Some(oscillator);
                 self.rta_config_before = rta_previous;
                 self.measurement_rta = rta_measurement;
@@ -6207,6 +6279,126 @@ mod tests {
         let (message, error) = app.toast.clone().expect("the error is reported");
         assert!(error);
         assert!(message.contains("preamp gain"), "{message}");
+    }
+
+    #[test]
+    fn the_test_signal_starts_after_the_noise_floor_is_stored() {
+        let (wing, commands) = WingService::recording();
+        let mut app = test_app_with_wing(wing);
+        app.settings.measurement_source = MeasurementSource::WingNetwork;
+        app.rta_frame = Some(rta_band_frame(1));
+        app.rta_last_seen = Some(Instant::now());
+        app.begin_measurement();
+        assert!(matches!(app.measure_state, MeasureState::Starting));
+
+        app.on_wing_event(measurement_prepared(Some(measurement_rta())));
+        assert!(
+            matches!(app.measure_state, MeasureState::PreFloorCapturing { .. }),
+            "the capture starts with the signal-off floor"
+        );
+        assert!(
+            !app.osc_started,
+            "the oscillator must not run before the floor is stored"
+        );
+        let before: Vec<_> = commands.try_iter().collect();
+        assert!(
+            !before
+                .iter()
+                .any(|command| matches!(command, WingCommand::StartOscillator(_))),
+            "no test signal may start before the floor"
+        );
+
+        pass_pre_measurement_floor(&mut app);
+        assert!(app.osc_started, "the test signal starts after the floor");
+        let after: Vec<_> = commands.try_iter().collect();
+        assert!(
+            after
+                .iter()
+                .any(|command| matches!(command, WingCommand::StartOscillator(_))),
+            "the oscillator is started once the floor is stored"
+        );
+    }
+
+    #[test]
+    fn an_automatic_run_captures_the_noise_floor_before_the_test_tone() {
+        let (wing, commands) = WingService::recording();
+        let mut app = test_app_with_wing(wing);
+        app.settings.measurement_source = MeasurementSource::WingNetwork;
+        app.rta_frame = Some(rta_band_frame(1));
+        app.rta_last_seen = Some(Instant::now());
+        app.begin_auto_tune();
+        let run_id = app.auto_run.as_ref().expect("automatic run").id;
+        let previous = OscillatorState {
+            index: 1,
+            mode: "PINK".into(),
+            frequency_hz: 1_000.0,
+            level_db: -20.0,
+            muted: true,
+            channel_mode: "MAIN".into(),
+        };
+        app.on_wing_event(WingEvent::AutoPrepared {
+            run_id,
+            result: Ok((measurement_rta(), measurement_rta(), -10.0, previous)),
+        });
+
+        assert!(
+            matches!(app.measure_state, MeasureState::PreFloorCapturing { .. }),
+            "the run opens with the signal-off floor"
+        );
+        assert!(!app.osc_started, "no tone before the floor is stored");
+        let before: Vec<_> = commands.try_iter().collect();
+        assert!(
+            !before
+                .iter()
+                .any(|command| matches!(command, WingCommand::StartOscillator(_))),
+            "the automatic run must not start the tone before its floor"
+        );
+
+        app.rta_frame = Some(floor_rta_frame(1));
+        app.rta_last_seen = Some(Instant::now());
+        for seq in 1..=50u64 {
+            app.on_rta_frame(floor_rta_frame(seq));
+            if !matches!(app.measure_state, MeasureState::PreFloorCapturing { .. }) {
+                break;
+            }
+        }
+        assert_eq!(
+            app.auto_run.as_ref().map(|run| run.phase),
+            Some(auto_tune::AutoPhase::Gain),
+            "the gain phase starts once the floor is stored"
+        );
+        assert!(app.osc_started, "the test tone starts after the floor");
+        let after: Vec<_> = commands.try_iter().collect();
+        assert!(
+            after
+                .iter()
+                .any(|command| matches!(command, WingCommand::StartOscillator(_))),
+            "the tone is started after the floor"
+        );
+
+        // The first measurement reuses that floor: same path, same preamp.
+        app.begin_measurement();
+        assert!(matches!(app.measure_state, MeasureState::Starting));
+        app.on_wing_event(WingEvent::MeasurementPrepared {
+            slot: 2,
+            geq: GeqState::default(),
+            oscillator: OscillatorState {
+                index: 1,
+                mode: "PINK".into(),
+                frequency_hz: 1_000.0,
+                level_db: -20.0,
+                muted: true,
+                channel_mode: "MAIN".into(),
+            },
+            routed_channels: vec![1],
+            rta_previous: None,
+            rta_measurement: Some(measurement_rta()),
+            input_gain: -10.0,
+        });
+        assert!(
+            matches!(app.measure_state, MeasureState::AwaitingSignal { .. }),
+            "a valid opening floor is reused instead of cutting the tone again"
+        );
     }
 
     #[test]

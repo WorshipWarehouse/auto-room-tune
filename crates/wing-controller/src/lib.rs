@@ -21,8 +21,8 @@ pub use transport::{
     DiscoveredConsole, LibwingTransport, NodeDefInfo, NodeKind, NodeValue, RtaFrame, WingTransport,
 };
 
-#[cfg(test)]
-mod mock;
+#[cfg(any(test, feature = "mock"))]
+pub mod mock;
 #[cfg(test)]
 mod tests;
 

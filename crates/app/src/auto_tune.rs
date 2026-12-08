@@ -1,12 +1,13 @@
 //! Automated tonal-balance tuning.
 //!
 //! The user arms one confirmed session. The app then:
-//! 1. points the WING RTA at the measurement input,
-//! 2. brings the mic preamp into a usable range (and raises the oscillator if
+//! 1. points the WING RTA at the measurement input and isolates the target,
+//! 2. captures a signal-off noise floor before any test tone exists,
+//! 3. brings the mic preamp into a usable range (and raises the oscillator if
 //!    the preamp is already at maximum),
-//! 3. measures, solves, snapshots and applies the GEQ,
-//! 4. measures again and repeats until the response is close enough,
-//! 5. restores the console RTA/oscillator settings and posts a macOS
+//! 4. measures, solves, snapshots and applies the GEQ,
+//! 5. measures again and repeats until the response is close enough,
+//! 6. restores the console RTA/oscillator settings and posts a macOS
 //!    notification.
 //!
 //! Every GEQ write still uses the transactional apply path. Stopping the run
@@ -118,10 +119,20 @@ impl AutoRun {
         oscillator_before: f64,
         oscillator_previous: OscillatorState,
     ) {
-        self.phase = AutoPhase::Gain;
+        // The run stays in Preparing: it stores its opening signal-off floor
+        // before the tone starts, and floor_stored() then opens the gain phase.
         self.gain_before = Some(gain);
         self.oscillator_before = Some(oscillator_before);
         self.oscillator_previous = Some(oscillator_previous);
+    }
+
+    /// The opening signal-off floor is stored: the gain phase starts with the
+    /// test signal running.
+    pub(crate) fn floor_stored(&mut self) {
+        if self.phase != AutoPhase::Preparing {
+            return;
+        }
+        self.phase = AutoPhase::Gain;
         self.settle_until = Some(Instant::now() + Duration::from_millis(900));
     }
 }
@@ -160,6 +171,14 @@ impl AutoEqApp {
             );
             return;
         }
+        let Some(destination) = self.destination else {
+            self.error("Select a GEQ destination before the automatic tune.");
+            return;
+        };
+        let Some(slot) = self.geq_slot else {
+            self.error("Select a GEQ slot before the automatic tune.");
+            return;
+        };
         let run_id = self.next_auto_id;
         self.next_auto_id = self.next_auto_id.wrapping_add(1).max(1);
         self.late_prepare_restore = None;
@@ -171,6 +190,9 @@ impl AutoEqApp {
         self.auto_restore = None;
         self.auto_restore_deadline = None;
         self.auto_run = Some(AutoRun::new(run_id, self.settings.auto_passes));
+        // Every run measures its own opening signal-off floor.
+        self.noise_floor = None;
+        self.noise_floor_note = None;
         self.proposal = None;
         self.proposal_expected = None;
         self.measurement_usable = false;
@@ -178,8 +200,11 @@ impl AutoEqApp {
         self.ensure_writes();
         self.wing.send(WingCommand::PrepareAuto {
             run_id,
+            slot,
+            point: self.insert_point,
             rta_channel: self.settings.mic_channel,
             oscillator: self.oscillator_config(),
+            destination,
         });
         self.ok("Preparing the wireless automatic tune…");
     }
@@ -196,8 +221,9 @@ impl AutoEqApp {
             .unwrap_or(false);
         if !accepted {
             // Stop may have arrived while the worker was still preparing. The
-            // worker has already repointed the RTA and started the oscillator,
-            // so undo that here instead of attaching it to a cancelled run.
+            // worker has already repointed the RTA, isolated the console and
+            // configured the oscillator, so undo that here instead of
+            // attaching it to a cancelled run.
             if !self.auto_active()
                 && !self.measure_state.active()
                 && !self.balance_running
@@ -234,11 +260,16 @@ impl AutoEqApp {
                 self.rta_config_before = Some(previous);
                 self.measurement_rta = Some(measurement);
                 self.input_gain = Some(gain);
-                self.osc_started = true;
+                // Not running yet: the run opens with a signal-off floor, so
+                // the floor is measured before the first tone exists.
+                self.osc_started = false;
                 self.ok(format!(
-                    "Noise is running. Current mic preamp gain: {gain:+.1} dB; setting the \
-                     measurement level…"
+                    "Reference mic preamp at {gain:+.1} dB; capturing a signal-off noise \
+                     floor before the test tone…"
                 ));
+                // start_signal_after_floor() starts the tone once that floor
+                // is stored and hands over to the gain phase.
+                self.begin_pre_measurement_floor();
             }
             Err(e) => self.auto_fail(format!("Could not prepare the automatic tune: {e}")),
         }
@@ -793,7 +824,7 @@ mod tests {
     }
 
     #[test]
-    fn accepted_preparation_enters_gain_setup() {
+    fn accepted_preparation_waits_for_the_opening_floor() {
         let mut run = AutoRun::new(1, 3);
         let previous = OscillatorState {
             index: 1,
@@ -804,9 +835,12 @@ mod tests {
             channel_mode: "POST".into(),
         };
         run.prepare_succeeded(-10.0, -20.0, previous);
-        assert_eq!(run.phase, AutoPhase::Gain);
+        assert_eq!(run.phase, AutoPhase::Preparing);
         assert_eq!(run.gain_before, Some(-10.0));
         assert_eq!(run.oscillator_before, Some(-20.0));
+        run.floor_stored();
+        assert_eq!(run.phase, AutoPhase::Gain);
+        assert!(run.settle_until.is_some());
         let restored = run.oscillator_previous.expect("full state snapshot");
         assert_eq!(restored.mode, "PINK");
         assert_eq!(restored.frequency_hz, 1000.0);

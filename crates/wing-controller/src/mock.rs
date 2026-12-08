@@ -1,5 +1,6 @@
-//! A fake console for tests. It is compiled only under `cfg(test)` so mock
-//! values can never be mistaken for live hardware data.
+//! A fake console for tests. It is compiled only under `cfg(test)` or the
+//! `mock` feature (enabled by dev-dependencies), so mock values can never be
+//! mistaken for live hardware data.
 
 use std::collections::HashMap;
 
@@ -89,6 +90,16 @@ impl MockTransport {
             m.add_node(&format!("/ch/{n}/mute"), NodeValue::Integer(0));
         }
         m.add_node("/ch/3/in/conn/grp", NodeValue::Text("OSC".into()));
+        // Preamp gains and an RTA configuration, so measurement preparation
+        // (which reads both) can run against the mock.
+        for n in 1..=3u8 {
+            m.add_node(&format!("/ch/{n}/in/set/$g"), NodeValue::Float(0.0));
+        }
+        m.add_node("/cfg/rta/rtasrc", NodeValue::Integer(1));
+        m.add_node("/cfg/rta/rtatap", NodeValue::Text("IN".into()));
+        m.add_node("/cfg/rta/rtadet", NodeValue::Text("AVG".into()));
+        m.add_node("/cfg/rta/rtaauto", NodeValue::Integer(0));
+        m.add_node("/cfg/rta/rtadecay", NodeValue::Text("SLOW".into()));
 
         m.add_node("/aux/1/name", NodeValue::Text("Monitors".into()));
         m.add_node("/aux/1/preins/ins", NodeValue::Text("NONE".into()));
