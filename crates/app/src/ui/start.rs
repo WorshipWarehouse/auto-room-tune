@@ -28,8 +28,8 @@ impl AutoEqApp {
             card(ui, "Finish an interrupted change", |ui| {
                 ui.label(
                     RichText::new(format!(
-                        "An earlier correction to FX{} was started but not finished.",
-                        pending.slot
+                        "An earlier correction to {} was started but not finished.",
+                        crate::eq_target_label(pending.slot)
                     ))
                     .size(TYPE_BODY)
                     .strong()
@@ -315,7 +315,7 @@ impl AutoEqApp {
                     ui.label(
                         RichText::new(format!(
                             "{} speaker done. Next: Setup → switch to the other speaker, read its \
-                             GEQ, and tune. The app mutes the other channels for each capture. \
+                             EQ, and tune. The app mutes the other channels for each capture. \
                              Then choose Both and run the center match.",
                             self.settings.pair_side.label()
                         ))

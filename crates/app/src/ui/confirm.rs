@@ -204,7 +204,7 @@ impl AutoEqApp {
                 }
                 Confirm::PairTrim(plan) => {
                     ui.label(
-                        RichText::new("Write a per-side GEQ trim?")
+                        RichText::new("Write a per-side level trim?")
                             .strong()
                             .size(15.0),
                     );
@@ -212,20 +212,25 @@ impl AutoEqApp {
                     checklist(ui, "Console connected", self.identity.is_some());
                     checklist(
                         ui,
-                        &format!("{} GEQ still selected", plan.side.label()),
+                        &format!("{} EQ still selected", plan.side.label()),
                         self.speaker_profile(plan.side).fx_slot == Some(plan.slot),
                     );
                     ui.add_space(6.0);
+                    // A built-in PIA 560 has no FX slot and no insert; naming
+                    // either would describe a signal path that does not exist.
+                    let target = crate::eq_target_label(plan.slot);
+                    let at = if plan.slot == crate::PIA_SLOT {
+                        plan.destination.to_string()
+                    } else {
+                        format!("{} {}", plan.destination, plan.point)
+                    };
                     ui.label(
                         RichText::new(format!(
-                            "{} {} by {:.2} dB: FX{} on {} {} · GEQ trim {:+.2} → {:+.2} dB. \
+                            "{} {} by {:.2} dB: {target} on {at} · EQ trim {:+.2} → {:+.2} dB. \
                              Predicted level {:.1} dB; target {:.1} dB.",
                             plan.kind.verb_cap(),
                             plan.side.label().to_lowercase(),
                             plan.delta_db.abs(),
-                            plan.slot,
-                            plan.destination,
-                            plan.point,
                             plan.current_trim_db,
                             plan.new_trim_db,
                             plan.predicted_level_db,
@@ -430,11 +435,7 @@ impl AutoEqApp {
                     ui.label(
                         RichText::new(format!(
                             "{} via {via}\n{} · {non_flat} non-flat band{} · trim {:+.2} dB",
-                            if *slot == crate::PIA_SLOT {
-                                "built-in PIA 560".to_string()
-                            } else {
-                                format!("FX{slot}")
-                            },
+                            crate::eq_target_label(*slot),
                             state.kind.label(),
                             plural(non_flat),
                             state.trim_db
@@ -445,7 +446,7 @@ impl AutoEqApp {
                     ui.add_space(6.0);
                     hint(
                         ui,
-                        "The restore re-reads the GEQ, writes the snapshot's bands and output \
+                        "The restore re-reads the EQ, writes the snapshot's bands and output \
                          trim, and verifies both.",
                     );
                     ui.add_space(10.0);

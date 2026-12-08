@@ -1,7 +1,8 @@
 # WING 31-band GEQ model
 
 The app also supports the WING's built-in **PIA 560** ten-band EQ on bus,
-matrix and main strips. It is not an FX slot: see
+matrix and main strips. It is not an FX slot: it can stand in for one on a
+single target or on either side of the left/right pair. See
 [wing-integration.md](wing-integration.md#built-in-pia-560-eq-no-fx-slot).
 
 ## Protocol facts used by the app

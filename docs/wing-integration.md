@@ -148,8 +148,12 @@ of an inserted FX GEQ. Slot `0` is an app-level sentinel, never sent to
   with the reviewed state, write changed bands in 0.1 dB steps, read back all
   ten bands (and the gain where present), and restore what this operation
   changed if verification fails. Snapshots use slot `0`.
-- PIA is single-target only. The stereo center match continues to require
-  separate FX-slot GEQs.
+- PIA works for a single target and for each side of the left/right pair. Two
+  sides may both use PIA when they are different destinations; two FX sides
+  still need separate slots. The stereo center match reads and trims each side
+  through the same slot sentinel, so it needs no FX slot either. A strip with
+  no output-gain node (for example Main 2) can still take the ten-band
+  correction, but a center-match trim on that side is refused before any write.
 
 ## Measurement isolation (mutes, not solos)
 

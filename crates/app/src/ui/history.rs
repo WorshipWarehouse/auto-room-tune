@@ -55,11 +55,7 @@ impl AutoEqApp {
                 ui.label(
                     RichText::new(format!(
                         "{} via {} {} · {} band(s) changed · undo available",
-                        if receipt.slot == crate::PIA_SLOT {
-                            "PIA 560".to_string()
-                        } else {
-                            format!("FX{}", receipt.slot)
-                        },
+                        crate::eq_target_label(receipt.slot),
                         receipt.destination,
                         receipt.point,
                         receipt.bands_written.len()
@@ -146,11 +142,7 @@ impl AutoEqApp {
                         RichText::new(format!(
                             "{} · {} · {} · {}",
                             fmt_date(snapshot.created_epoch_s),
-                            if snapshot.slot == crate::PIA_SLOT {
-                                "PIA 560".to_string()
-                            } else {
-                                format!("FX{}", snapshot.slot)
-                            },
+                            crate::eq_target_label(snapshot.slot),
                             snapshot.state.kind.label(),
                             snapshot.note
                         ))
@@ -195,11 +187,7 @@ impl AutoEqApp {
                             "{} · {} · {} · RMS {:.2} → {:.2} dB · {}",
                             fmt_date(record.created_epoch_s),
                             friendly_curve_name(&record.target_name),
-                            if record.slot == crate::PIA_SLOT {
-                                "PIA 560".to_string()
-                            } else {
-                                format!("FX{}", record.slot)
-                            },
+                            crate::eq_target_label(record.slot),
                             record.rms_before_db,
                             record.rms_after_db,
                             if record.applied {

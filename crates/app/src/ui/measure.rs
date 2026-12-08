@@ -591,7 +591,7 @@ impl AutoEqApp {
                     ui.horizontal(|ui| {
                         ui.add(egui::Spinner::new().size(16.0));
                         ui.label(
-                            RichText::new("Writing and verifying the GEQ trim…")
+                            RichText::new("Writing and verifying the EQ trim…")
                                 .size(11.0)
                                 .color(WARN),
                         );
@@ -807,12 +807,12 @@ impl AutoEqApp {
                             ui.add_space(8.0);
                             ui.label(
                                 RichText::new(format!(
-                                    "Trim applied: {} {} by {:.2} dB → FX{} trim {:+.2} dB. \
+                                    "Trim applied: {} {} by {:.2} dB → {} trim {:+.2} dB. \
                                  Confirmation sweep required.",
                                     plan.kind.verb(),
                                     plan.side.label().to_lowercase(),
                                     plan.delta_db.abs(),
-                                    plan.slot,
+                                    crate::eq_target_label(plan.slot),
                                     plan.new_trim_db
                                 ))
                                 .size(11.0)
@@ -945,7 +945,7 @@ impl AutoEqApp {
                                     ui.add_space(6.0);
                                     ui.label(
                                         RichText::new(format!(
-                                            "{}{} {} by {:.2} dB → FX{} trim {:+.2} → {:+.2} dB. \
+                                            "{}{} {} by {:.2} dB → {} trim {:+.2} → {:+.2} dB. \
                                          Predicted {:.1} dB, target {:.1} dB.",
                                             if plan.recommended {
                                                 "Recommended: "
@@ -955,7 +955,7 @@ impl AutoEqApp {
                                             verb,
                                             side,
                                             plan.delta_db.abs(),
-                                            plan.slot,
+                                            crate::eq_target_label(plan.slot),
                                             plan.current_trim_db,
                                             plan.new_trim_db,
                                             plan.predicted_level_db,

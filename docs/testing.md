@@ -7,11 +7,11 @@ cd wing-autoeq
 cargo test --workspace
 ```
 
-Current result: **190 passed, 0 failed**.
+Current result: **200 passed, 0 failed**.
 
 | Area | Tests | What is covered |
 |---|---:|---|
-| `app` | 60 | automatic signal-off floor before every capture and the capture continuing after it; measurement routing binding; prepared-time spatial context (including the verified console RTA configuration) consumed by each position, so the worker's normal oscillator mute cannot invalidate the average; noise-floor context keyed by console host and serial; in-process spatial workflow start → capture → partial set → remove-last → average → Review, including the Review gate on a partial set and successful generation after the average; RTA-context position rejection; RTA drift abort during a capture; a refused start preserving the open set; WING noise-floor success with the verified RTA; failed floor frame restoring the previous RTA with a recording WingService asserting the ordered restore commands; a failed preparation closing the write gate; a floor refused while a spatial set is open; center-match state transitions, trim plans and self-validating confirmation; reference-mic gain normalization (manual and center match); apply-versus-restore completion semantics; WING USB device detection; PIA destination validation; permission-state mapping; capture-error classification; WING RTA-to-spectrum conversion; automatic-tune preparation, phase transitions, completion rules and pass bounds |
+| `app` | 69 | automatic signal-off floor before every capture and the capture continuing after it; measurement routing binding; prepared-time spatial context (including the verified console RTA configuration) consumed by each position, so the worker's normal oscillator mute cannot invalidate the average; noise-floor context keyed by console host and serial; in-process spatial workflow start → capture → partial set → remove-last → average → Review, including the Review gate on a partial set and successful generation after the average; RTA-context position rejection; RTA drift abort during a capture; a refused start preserving the open set; WING noise-floor success with the verified RTA; failed floor frame restoring the previous RTA with a recording WingService asserting the ordered restore commands; a failed preparation closing the write gate; a floor refused while a spatial set is open; center-match state transitions, trim plans and self-validating confirmation; reference-mic gain normalization (manual and center match); apply-versus-restore completion semantics; WING USB device detection; PIA destination validation; permission-state mapping; capture-error classification; WING RTA-to-spectrum conversion; automatic-tune preparation, phase transitions, completion rules and pass bounds; using the built-in PIA 560 as either side's EQ in the left/right workflow, including the switch from an FX slot, the pair-binding rules for two built-in EQs and restoring a built-in-EQ snapshot regardless of insert point |
 | `audio-engine` unit | 5 | weighting, IEC bands, FFT analyser, calibration |
 | `audio-engine` parity | 3 | 31 bands, 240 hires points, A/B/C/Z vs C++ |
 | `geq` | 11 | centres, quantisation, flatness, cascade, influence matrix, TRU, PIA 560 ten-band mapping |
@@ -19,7 +19,7 @@ Current result: **190 passed, 0 failed**.
 | `optimizer` | 23 | error metrics, smoothing, limits, nulls, prediction, PIA active-band constraint |
 | `storage` | 17 | settings, curves, measurements, snapshots, pair profiles, atomic files, IDs, schema compatibility |
 | `target-curves` | 8 | interpolation, CSV, validation, editing |
-| `wing-controller` | 29 | mock discovery, inventory, GEQ mapping, built-in PIA 560 read/write, PIA without an output gain, read-only gate, stale-state refusal for apply/restore, verified writes, trim writes, rollback, oscillator, RTA decoding, measurement mute isolation and exact restore |
+| `wing-controller` | 30 | mock discovery, inventory, GEQ mapping, built-in PIA 560 read/write, PIA without an output gain, read-only gate, stale-state refusal for apply/restore, verified writes, trim writes (including the built-in PIA 560 output gain), rollback, oscillator, RTA decoding, measurement mute isolation and exact restore |
 
 The mock console is compiled only under `#[cfg(test)]`; it cannot appear in the
 running application. There is no demo mode and no synthetic "live" data.

@@ -213,8 +213,14 @@ console once before the first run:
 - **No-FX-slot path (PIA 560):** on a bus, matrix or main strip, select the
   built-in **PIA 560** EQ model and enable that EQ, with mix at 100%. The app
   reads and writes its ten octave bands (31 Hz–16 kHz) directly, so no FX slot
-  or insert is used. This is intended for sub and other broad corrections and
-  is single-target only; stereo center match still uses FX-slot GEQs.
+  or insert is used. In **Setup → Which EQ may the app adjust?**, choose
+  **Use the console's built-in EQ (PIA 560)** instead of an FX slot. This is
+  intended for subs and other broad corrections, and also works for each side
+  of the left/right speaker pair, so a console with only two FX GEQs can still
+  tune a third output such as the subs. Ten bands are coarser than a 31-band
+  GEQ; the stereo center match can still compare the two sides, but a level
+  trim needs the strip's output gain (Main 2 has none, so its trim cannot be
+  written).
 - Route the WING pink-noise oscillator to at least one channel that feeds the PA.
   The app verifies this and refuses to measure if no oscillator-fed channel is
   found.
@@ -233,9 +239,10 @@ console once before the first run:
    wireless** selected and choose the WING input carrying the reference mic.
    Add a calibration CSV under **Calibration (optional)** if the microphone has
    one.
-3. **Choose the destination.** On **Connect → Target**, select the speaker bus,
-   insert point and GEQ FX slot, then **Read GEQ**. Pick **Flat response** or a
-   saved curve as the goal. **Edit target…** opens the curve editor.
+3. **Choose the destination.** On **Connect → Target**, select the speaker bus
+   and either an FX-slot GEQ (with its insert point) or the console's built-in
+   **PIA 560** EQ, then **Read EQ**. Pick **Flat response** or a saved curve as
+   the goal. **Edit target…** opens the curve editor.
 4. **Place the microphone** where people sit, then press **Start automatic
    tune** on **Tonal tune** or **Measure** and confirm. The app handles gain,
    noise, measurement, correction and verification.
@@ -281,7 +288,7 @@ source is restored when the console reconnects.
 | Read-only session | The console is readable as soon as it connects, but writes stay disabled until a change is armed. |
 | Explicit confirmation | The automatic run needs one confirmation. Manual actions — starting the oscillator, a single measurement, the center-match sweep, a per-side trim, applying a correction and restoring a snapshot — each ask separately. |
 | Mandatory snapshot | The GEQ state is saved before the first write of a run and is available for undo. |
-| Destination verification | The selected bus, insert point and GEQ slot are checked before a measurement is bound to them. |
+| Destination verification | The selected bus, insert point and EQ (FX slot or built-in PIA 560) are checked before a measurement is bound to them. |
 | Per-band verification | All active bands (31 for a GEQ, 10 for PIA 560) and the output gain/trim are read back after the write. If a value does not verify, the app attempts to roll back every band and trim value it wrote and reports any failure. |
 | Stale-state protection | A restore re-reads the console and aborts if the GEQ no longer matches the expected state. |
 | Mute isolation | Before each measurement the app snapshots every input, aux, bus, matrix and main mute it will change, verifies the writes, and restores exactly those states on completion, Stop, failure, disconnect or quit. The reference mic, the oscillator-fed channel(s) and the selected target are never muted. A force-quit during a capture is the one case the app cannot undo; check the WING mutes before the next service. |

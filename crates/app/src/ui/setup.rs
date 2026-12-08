@@ -992,11 +992,15 @@ impl AutoEqApp {
             return;
         };
         let geq_ready = self.geq_current.is_some();
-        if pia_destination_ok(dest) && !self.settings.stereo_pair {
+        // The built-in EQ is an alternative to a loaded FX GEQ, not a separate
+        // workflow. It is offered on every bus, matrix and main — including
+        // each side of the left/right pair — so a rig with only two FX slots
+        // can still tune the subs without giving one up.
+        if pia_destination_ok(dest) {
             let selected = self.geq_slot == Some(PIA_SLOT);
             ui.horizontal(|ui| {
                 if ui
-                    .selectable_label(selected, "Use the console's built-in EQ")
+                    .selectable_label(selected, "Use the console's built-in EQ (PIA 560)")
                     .clicked()
                 {
                     self.set_pia_eq(dest);
@@ -1008,10 +1012,19 @@ impl AutoEqApp {
                     }
                 }
             });
-            hint(
-                ui,
-                "No extra gear to add. The console must already have this EQ switched on for that output.",
-            );
+            if selected {
+                hint(
+                    ui,
+                    "No FX slot or insert used. Ten fixed bands, so the correction is coarser \
+                     than a 31-band GEQ. The console must already have this EQ switched on for \
+                     that output.",
+                );
+            } else {
+                hint(
+                    ui,
+                    "No FX slot free? The console's own EQ needs no insert and no extra gear.",
+                );
+            }
         }
         if self.geq_slot == Some(PIA_SLOT)
             && !self.geq_slots.is_empty()
@@ -1204,7 +1217,7 @@ impl AutoEqApp {
                     !self.run_active(),
                     egui::Checkbox::new(&mut enabled, "Tune left and right speakers separately"),
                 )
-                .on_hover_text("Off keeps the single-bus workflow. On gives Left and Right their own GEQ and destination.")
+                .on_hover_text("Off keeps the single-bus workflow. On gives Left and Right their own EQ and destination.")
                 .changed()
             {
                 self.set_stereo_pair(enabled);
@@ -1212,7 +1225,7 @@ impl AutoEqApp {
             if !self.settings.stereo_pair {
                 ui.label(
                     RichText::new(
-                        "Off: one target and one GEQ, as before. Turn this on when left and right \
+                        "Off: one target and one EQ, as before. Turn this on when left and right \
                          have their own inserts.",
                     )
                     .size(TYPE_BODY)
@@ -1261,13 +1274,23 @@ impl AutoEqApp {
             });
             ui.label(
                 RichText::new(format!(
-                    "Tuning the {} side. Read its GEQ. The app mutes the other channels and outputs \
+                    "Tuning the {} side. Read its EQ. The app mutes the other channels and outputs \
                      for each capture, then restores them. Switch sides after the result is \
                      written.",
                     active.label()
                 ))
                 .size(TYPE_BODY)
                 .color(ACCENT),
+            );
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new(
+                    "Tuning subs or another output as well? Turn this pair off, choose that output \
+                     and the console's built-in EQ, then turn the pair back on. Both side \
+                     bindings are kept.",
+                )
+                .size(TYPE_BODY)
+                .color(MUTED),
             );
 
             ui.add_space(6.0);

@@ -63,6 +63,16 @@ const BG: Color32 = Color32::from_rgb(13, 14, 16);
 /// Pseudo FX slot for the destination's built-in PIA 560 EQ. The controller
 /// routes slot 0 through the bus/matrix/main EQ instead of `/fx/0`.
 pub(crate) const PIA_SLOT: u8 = 0;
+
+/// Operator-facing name for an EQ target. Slot 0 is the strip's built-in
+/// PIA 560; the app never shows "FX0".
+pub(crate) fn eq_target_label(slot: u8) -> String {
+    if slot == PIA_SLOT {
+        "PIA 560".into()
+    } else {
+        format!("FX{slot}")
+    }
+}
 const PANEL: Color32 = Color32::from_rgb(23, 25, 29);
 const PANEL_ALT: Color32 = Color32::from_rgb(31, 34, 39);
 const FIELD: Color32 = Color32::from_rgb(38, 41, 47);
@@ -3211,7 +3221,7 @@ impl AutoEqApp {
 
     fn set_geq_slot(&mut self, slot: u8) {
         if self.run_active() {
-            self.error("Stop the current measurement before changing the GEQ slot.");
+            self.error("Stop the current measurement before changing the EQ.");
             return;
         }
         if self.geq_slot != Some(slot) {
@@ -3235,17 +3245,13 @@ impl AutoEqApp {
             self.error("The built-in PIA 560 is available on bus, matrix and main strips only.");
             return;
         }
-        if self.settings.stereo_pair {
-            self.error(
-                "The built-in PIA 560 is available in single-target mode; turn off the stereo \
-                 pair or use an FX-slot GEQ.",
-            );
-            return;
-        }
+        // The built-in EQ lives on the strip; an insert point is not part of
+        // the binding. Record Post before the side profile is saved so it never
+        // keeps a stale Pre from an earlier FX-slot profile.
+        self.insert_point = InsertPoint::Post;
+        self.settings.insert_point = InsertPoint::Post;
         self.set_geq_slot(PIA_SLOT);
         if self.geq_slot == Some(PIA_SLOT) {
-            self.insert_point = InsertPoint::Post;
-            self.settings.insert_point = InsertPoint::Post;
             self.persist_settings();
             self.wing.send(WingCommand::ReadGeq {
                 slot: PIA_SLOT,
@@ -3339,6 +3345,12 @@ impl AutoEqApp {
                 profile.fx_slot = None;
             }
         }
+        // PIA is a property of a bus, matrix or main strip, so a profile that
+        // moves a side to a channel (or has no destination) cannot keep it.
+        if profile.fx_slot == Some(PIA_SLOT) && !profile.destination.is_some_and(pia_destination_ok)
+        {
+            profile.fx_slot = None;
+        }
         if profile.destination.is_none() {
             profile.fx_slot = None;
         }
@@ -3354,16 +3366,7 @@ impl AutoEqApp {
             return;
         }
         if enabled {
-            if self.geq_slot == Some(PIA_SLOT) {
-                self.geq_slot = None;
-                self.geq_current = None;
-                self.settings.fx_slot = None;
-                self.ok(
-                    "The built-in PIA 560 is single-target only; choose an FX-slot GEQ for each \
-                     side.",
-                );
-            }
-            // Carry the current single-target binding into Left the first time
+            // Carry the current binding into Left the first time
             // the pair is enabled. An existing Left binding is never replaced.
             if self.settings.left_speaker.destination.is_none() && self.destination.is_some() {
                 self.settings.left_speaker = self.active_speaker_profile();
@@ -3398,7 +3401,7 @@ impl AutoEqApp {
         self.store_speaker_profile(side, profile.clone());
         self.apply_speaker_profile(profile);
         self.ok(format!(
-            "{} speaker selected. Read its GEQ before tuning.",
+            "{} speaker selected. Read its EQ before tuning.",
             side.label()
         ));
     }
@@ -3406,18 +3409,16 @@ impl AutoEqApp {
     fn pair_bindings(&self) -> Result<(SideBinding, SideBinding), String> {
         let left = self.side_binding(PairSide::Left)?;
         let right = self.side_binding(PairSide::Right)?;
-        if left.slot == PIA_SLOT || right.slot == PIA_SLOT {
+        if left.destination == right.destination {
             return Err(
-                "The built-in PIA 560 is available in single-target mode; use FX-slot GEQs for \
-                 a stereo center match."
-                    .into(),
+                "Left and Right must use different destinations for the center match.".into(),
             );
         }
-        if left.slot == right.slot || left.destination == right.destination {
-            return Err(
-                "Left and Right must use different destinations and GEQ slots for the center match."
-                    .into(),
-            );
+        // Both sides may use the built-in EQ: those are separate EQs on
+        // separate strips even though both are slot 0. Two FX sides still need
+        // separate slots, because one slot holds one effect.
+        if left.slot != PIA_SLOT && left.slot == right.slot {
+            return Err("Left and Right must use different GEQ slots for the center match.".into());
         }
         Ok((left, right))
     }
@@ -3429,14 +3430,7 @@ impl AutoEqApp {
             .ok_or_else(|| format!("Choose a destination for the {} speaker.", side.label()))?;
         let slot = profile
             .fx_slot
-            .ok_or_else(|| format!("Choose a GEQ slot for the {} speaker.", side.label()))?;
-        if slot == PIA_SLOT {
-            return Err(
-                "The built-in PIA 560 is available in single-target mode; use an FX-slot GEQ \
-                 for a stereo center match."
-                    .into(),
-            );
-        }
+            .ok_or_else(|| format!("Choose an EQ for the {} speaker.", side.label()))?;
         let Some(info) = self.destination_info(destination) else {
             return Err(format!(
                 "The {} speaker's destination is not in the current console inventory. Refresh \
@@ -3444,6 +3438,20 @@ impl AutoEqApp {
                 side.label()
             ));
         };
+        if slot == PIA_SLOT {
+            if !pia_destination_ok(destination) {
+                return Err(format!(
+                    "The built-in PIA 560 is available on bus, matrix and main strips only; \
+                     choose an FX-slot EQ for the {} speaker.",
+                    side.label()
+                ));
+            }
+            return Ok(SideBinding {
+                slot,
+                destination,
+                point: profile.insert_point,
+            });
+        }
         if !self.geq_slots.iter().any(|loaded| loaded.slot == slot) {
             return Err(format!(
                 "FX{slot} is not a loaded 31-band GEQ for the {} speaker.",
@@ -3518,11 +3526,11 @@ impl AutoEqApp {
             return;
         }
         let note = format!(
-            "Before center-match trim: {} {} by {:.2} dB (FX{})",
+            "Before center-match trim: {} {} by {:.2} dB ({})",
             plan.kind.verb(),
             plan.side.label().to_lowercase(),
             plan.delta_db.abs(),
-            plan.slot
+            eq_target_label(plan.slot)
         );
         if !self.persist_snapshot(
             plan.slot,
@@ -3557,11 +3565,11 @@ impl AutoEqApp {
             .destination
             .map(|destination| destination.to_string())
             .unwrap_or_else(|| "Not set".into());
-        let slot = profile
-            .fx_slot
-            .map(|slot| format!("FX{slot}"))
-            .unwrap_or_else(|| "no GEQ".into());
-        format!("{destination} · {} · {slot}", profile.insert_point)
+        match profile.fx_slot {
+            Some(PIA_SLOT) => format!("{destination} · PIA 560"),
+            Some(slot) => format!("{destination} · {} · FX{slot}", profile.insert_point),
+            None => format!("{destination} · no EQ"),
+        }
     }
 
     fn retry_match_confirmation(&mut self) {
@@ -4191,6 +4199,17 @@ impl AutoEqApp {
         self.ok("Applying the correction and verifying every changed band…");
     }
 
+    /// A restore must happen on the target the snapshot was taken from. A PIA
+    /// snapshot has no insert point; an FX-slot snapshot must match it too.
+    fn restore_path_selected(
+        &self,
+        slot: u8,
+        destination: Destination,
+        point: InsertPoint,
+    ) -> bool {
+        self.destination == Some(destination) && (slot == PIA_SLOT || self.insert_point == point)
+    }
+
     fn begin_restore(
         &mut self,
         slot: u8,
@@ -4212,11 +4231,7 @@ impl AutoEqApp {
         let Some(current) = self.geq_current.clone() else {
             self.error(format!(
                 "Read {} in Setup before restoring; no write was made.",
-                if slot == PIA_SLOT {
-                    "the built-in PIA 560".to_string()
-                } else {
-                    format!("FX{slot}")
-                }
+                eq_target_label(slot)
             ));
             return;
         };
@@ -4224,17 +4239,18 @@ impl AutoEqApp {
             self.error(format!(
                 "The current EQ view is not {}. Read that target before restoring; no write \
                  was made.",
-                if slot == PIA_SLOT {
-                    "PIA 560".to_string()
-                } else {
-                    format!("FX{slot}")
-                }
+                eq_target_label(slot)
             ));
             return;
         }
-        if self.destination != Some(destination) || self.insert_point != point {
+        if !self.restore_path_selected(slot, destination, point) {
+            let target = if slot == PIA_SLOT {
+                destination.to_string()
+            } else {
+                format!("{destination} {point}")
+            };
             self.error(format!(
-                "Select {destination} {point} before restoring this snapshot; no write was made."
+                "Select {target} before restoring this snapshot; no write was made."
             ));
             return;
         }
@@ -5390,6 +5406,121 @@ mod tests {
             pre: InsertInfo::default(),
             post: InsertInfo { fx, on, mode: None },
         }
+    }
+
+    fn strip_at(destination: Destination) -> StripInfo {
+        StripInfo {
+            destination,
+            name: destination.to_string(),
+            pre: InsertInfo::default(),
+            post: InsertInfo::default(),
+        }
+    }
+
+    fn speaker_side(destination: Destination, fx_slot: u8) -> SpeakerProfile {
+        SpeakerProfile {
+            destination: Some(destination),
+            insert_point: InsertPoint::Post,
+            fx_slot: Some(fx_slot),
+        }
+    }
+
+    #[test]
+    fn a_pair_side_may_use_the_built_in_pia_560() {
+        let mut app = test_app();
+        let right = Destination::new(StripKind::Bus, 2);
+        app.settings.stereo_pair = true;
+        app.settings.left_speaker = speaker_side(Destination::new(StripKind::Bus, 1), PIA_SLOT);
+        app.settings.right_speaker = speaker_side(right, 2);
+        app.geq_slots = vec![GeqSlot {
+            slot: 2,
+            model: "GEQ".into(),
+        }];
+        app.inventory.push(StripInfo {
+            post: InsertInfo {
+                fx: Some(2),
+                on: true,
+                mode: None,
+            },
+            ..strip_at(right)
+        });
+
+        let (left_binding, right_binding) = app.pair_bindings().expect("both sides bind");
+        assert_eq!(left_binding.slot, PIA_SLOT);
+        assert_eq!(right_binding.slot, 2);
+        assert_ne!(left_binding.destination, right_binding.destination);
+    }
+
+    #[test]
+    fn both_sides_may_use_their_own_built_in_eq() {
+        let mut app = test_app();
+        let right = Destination::new(StripKind::Bus, 2);
+        app.settings.stereo_pair = true;
+        app.settings.left_speaker = speaker_side(Destination::new(StripKind::Bus, 1), PIA_SLOT);
+        app.settings.right_speaker = speaker_side(right, PIA_SLOT);
+        app.inventory.push(strip_at(right));
+
+        let (left_binding, right_binding) = app
+            .pair_bindings()
+            .expect("two built-in EQs on different strips bind");
+        assert_eq!(left_binding.slot, PIA_SLOT);
+        assert_eq!(right_binding.slot, PIA_SLOT);
+    }
+
+    #[test]
+    fn the_built_in_eq_can_be_chosen_inside_the_stereo_pair() {
+        let (wing, _commands) = WingService::recording();
+        let mut app = test_app_with_wing(wing);
+        app.settings.stereo_pair = true;
+        app.settings.pair_side = PairSide::Left;
+        app.insert_point = InsertPoint::Pre;
+        app.settings.insert_point = InsertPoint::Pre;
+
+        app.set_pia_eq(Destination::new(StripKind::Bus, 1));
+
+        assert_eq!(app.geq_slot, Some(PIA_SLOT));
+        assert_eq!(app.settings.left_speaker.fx_slot, Some(PIA_SLOT));
+        assert_eq!(
+            app.settings.left_speaker.insert_point,
+            InsertPoint::Post,
+            "a saved side must not keep a stale insert point for the built-in EQ"
+        );
+        assert!(app.settings.stereo_pair, "the pair workflow stays on");
+    }
+
+    #[test]
+    fn turning_on_the_stereo_pair_keeps_a_built_in_eq() {
+        let (wing, _commands) = WingService::recording();
+        let mut app = test_app_with_wing(wing);
+        app.geq_slot = Some(PIA_SLOT);
+
+        app.set_stereo_pair(true);
+
+        assert_eq!(app.geq_slot, Some(PIA_SLOT));
+        assert_eq!(app.settings.left_speaker.fx_slot, Some(PIA_SLOT));
+    }
+
+    #[test]
+    fn a_pia_snapshot_restores_regardless_of_insert_point() {
+        let mut app = test_app();
+        let dest = Destination::new(StripKind::Bus, 1);
+        app.insert_point = InsertPoint::Post;
+        assert!(app.restore_path_selected(PIA_SLOT, dest, InsertPoint::Pre));
+        assert!(app.restore_path_selected(2, dest, InsertPoint::Post));
+        assert!(!app.restore_path_selected(2, dest, InsertPoint::Pre));
+        assert!(!app.restore_path_selected(
+            PIA_SLOT,
+            Destination::new(StripKind::Bus, 2),
+            InsertPoint::Post
+        ));
+    }
+
+    #[test]
+    fn a_built_in_eq_does_not_follow_a_side_to_a_channel_strip() {
+        let mut app = test_app();
+        app.inventory.clear();
+        let profile = speaker_side(Destination::new(StripKind::Channel, 4), PIA_SLOT);
+        assert_eq!(app.sanitize_speaker_profile(profile).fx_slot, None);
     }
 
     #[test]

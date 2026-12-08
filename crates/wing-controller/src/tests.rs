@@ -86,6 +86,23 @@ fn trim_write_changes_only_the_trim() {
 }
 
 #[test]
+fn pia_trim_write_changes_only_the_built_in_output_gain() {
+    let mut c = controller();
+    c.set_writes_enabled(true);
+    let dest = Destination::new(StripKind::Bus, 1);
+    let before = c.read_geq_at(0, dest).unwrap();
+    assert_eq!(before.kind, GeqType::Pia560);
+
+    let receipt = c
+        .set_geq_trim_verified(0, &before, -2.5, dest, InsertPoint::Post)
+        .unwrap();
+    assert!((receipt.after.trim_db + 2.5).abs() < 1e-9);
+    assert_eq!(receipt.after.gains_db, before.gains_db);
+    assert!(receipt.bands_written.is_empty());
+    assert!((c.read_geq_at(0, dest).unwrap().trim_db + 2.5).abs() < 1e-9);
+}
+
+#[test]
 fn trim_write_refuses_a_stale_geq_state() {
     let mut c = controller();
     c.set_writes_enabled(true);
