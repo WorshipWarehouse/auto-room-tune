@@ -20,14 +20,14 @@ macOS, workspace at `wing-autoeq/`.
 ```text
 cargo check --workspace        clean (no warnings)
 cargo fmt --all -- --check     clean
-cargo test --workspace         187 passed, 0 failed
+cargo test --workspace         204 passed, 0 failed
 cargo run -p wing-autoeq -- --selftest
   audio DSP: OK; optimizer: 1.47 dB improvement
   PASS
 ```
 
-Test breakdown: app 60, audio-engine 5 unit + 3 C++ parity, geq 11, measurement
-34, optimizer 23, storage 17, target-curves 8, wing-controller 26 (mock console).
+Test breakdown: app 73, audio-engine 5 unit + 3 C++ parity, geq 11, measurement
+34, optimizer 23, storage 17, target-curves 8, wing-controller 30 (mock console).
 The app suite covers the measurement routing binding, apply-versus-restore
 completion semantics, WING USB device detection, permission-state mapping and
 capture-error classification, conversion of a 120-band WING RTA frame into the
