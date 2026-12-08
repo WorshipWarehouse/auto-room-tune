@@ -379,6 +379,21 @@ impl StoredNoiseFloor {
     fn matches_path(&self, app: &AutoEqApp) -> bool {
         self.mismatch(app).is_none()
     }
+
+    /// The decibel shift when the only path difference is the preamp gain.
+    /// The preamp is ahead of the RTA, so both the floor and the measurement
+    /// move by this amount: the stored floor can be rescaled instead of cutting
+    /// the test tone to capture a new one, which would average the tone's tail
+    /// into a supposedly signal-off floor.
+    fn gain_shift(&self, app: &AutoEqApp) -> Option<f64> {
+        let current = NoiseFloorContext::capture(app)?;
+        let delta = current.path.preamp_gain_db - self.context.path.preamp_gain_db;
+        let mut stored = self.context.clone();
+        let mut now = current;
+        stored.path.preamp_gain_db = 0.0;
+        now.path.preamp_gain_db = 0.0;
+        (delta.abs() > 1e-9 && stored == now).then_some(delta)
+    }
 }
 
 fn next_measurement_gain(gain_db: f64) -> Option<f64> {
@@ -2191,6 +2206,26 @@ impl AutoEqApp {
         if reusable {
             self.start_signal_after_floor(true);
             return;
+        }
+        // A preamp change inside an automatic run is not a new measurement
+        // path: the preamp scales the floor and the measurement by the same
+        // decibels. Rescale the opening floor rather than stopping the tone and
+        // averaging its decay into the next capture, which is what pushed the
+        // SNR towards the blocking threshold.
+        if self.auto_active() {
+            let rescaled = self.noise_floor.as_ref().and_then(|stored| {
+                let delta = stored.gain_shift(self)?;
+                let context = NoiseFloorContext::capture(self)?;
+                Some(StoredNoiseFloor {
+                    floor: stored.floor.shifted_db(delta),
+                    context,
+                })
+            });
+            if let Some(floor) = rescaled {
+                self.noise_floor = Some(floor);
+                self.start_signal_after_floor(true);
+                return;
+            }
         }
         let session = NoiseFloorSession::new(
             self.measurement_config(),
@@ -6398,6 +6433,66 @@ mod tests {
         assert!(
             matches!(app.measure_state, MeasureState::AwaitingSignal { .. }),
             "a valid opening floor is reused instead of cutting the tone again"
+        );
+    }
+
+    #[test]
+    fn an_automatic_pass_rescales_the_floor_instead_of_capturing_a_new_one() {
+        let (wing, commands) = WingService::recording();
+        let mut app = test_app_with_wing(wing);
+        app.settings.measurement_source = MeasurementSource::WingNetwork;
+        app.rta_frame = Some(rta_band_frame(1));
+        app.rta_last_seen = Some(Instant::now());
+        app.begin_auto_tune();
+        let run_id = app.auto_run.as_ref().expect("automatic run").id;
+        let previous = OscillatorState {
+            index: 1,
+            mode: "PINK".into(),
+            frequency_hz: 1_000.0,
+            level_db: -20.0,
+            muted: true,
+            channel_mode: "MAIN".into(),
+        };
+        app.on_wing_event(WingEvent::AutoPrepared {
+            run_id,
+            result: Ok((measurement_rta(), measurement_rta(), -10.0, previous)),
+        });
+        app.rta_frame = Some(floor_rta_frame(1));
+        app.rta_last_seen = Some(Instant::now());
+        for seq in 1..=50u64 {
+            app.on_rta_frame(floor_rta_frame(seq));
+            if !matches!(app.measure_state, MeasureState::PreFloorCapturing { .. }) {
+                break;
+            }
+        }
+        let stored = app
+            .noise_floor
+            .as_ref()
+            .expect("the opening floor is stored");
+        assert_eq!(stored.context.path.preamp_gain_db, -10.0);
+        let level_before = stored.floor.level_dbfs;
+        let _: Vec<_> = commands.try_iter().collect();
+
+        // The gain phase moves the preamp while the test tone is running.
+        app.input_gain = Some(-7.0);
+        app.begin_pre_measurement_floor();
+
+        assert!(
+            matches!(app.measure_state, MeasureState::AwaitingSignal { .. }),
+            "the pass continues on the stored floor"
+        );
+        let rescaled = app.noise_floor.as_ref().expect("the floor is kept");
+        assert_eq!(rescaled.context.path.preamp_gain_db, -7.0);
+        assert!(
+            (rescaled.floor.level_dbfs - (level_before + 3.0)).abs() < 1e-9,
+            "the floor follows the preamp gain"
+        );
+        let sent: Vec<_> = commands.try_iter().collect();
+        assert!(
+            !sent
+                .iter()
+                .any(|command| matches!(command, WingCommand::StopOscillator(_))),
+            "the test tone must keep running across a gain change"
         );
     }
 

@@ -52,6 +52,22 @@ pub struct NoiseFloor {
     pub calibration: Option<String>,
 }
 
+impl NoiseFloor {
+    /// Re-reference this floor to a different preamp gain. The preamp sits
+    /// ahead of the console RTA, so a gain change moves every band and the
+    /// broadband level by exactly the same number of decibels; the measurement
+    /// signal moves identically, so SNR is unchanged and the tone does not have
+    /// to be cut to capture a new floor.
+    pub fn shifted_db(&self, delta_db: f64) -> Self {
+        let mut shifted = self.clone();
+        for point in &mut shifted.bands.points {
+            point.gain_db += delta_db;
+        }
+        shifted.level_dbfs += delta_db;
+        shifted
+    }
+}
+
 /// Accumulates signal-off frames. Mirrors [`crate::MeasurementSession`] so both
 /// sides of the SNR comparison use the same averaging and smoothing.
 pub struct NoiseFloorSession {
@@ -330,6 +346,43 @@ pub fn apply_signal_to_noise(
 mod tests {
     use super::*;
     use audio_engine::BAND_COUNT;
+
+    #[test]
+    fn shifting_a_floor_moves_every_band_with_the_preamp() {
+        let floor = NoiseFloor {
+            bands: FrequencyResponse::new(vec![
+                ResponsePoint {
+                    frequency_hz: 100.0,
+                    gain_db: -60.0,
+                },
+                ResponsePoint {
+                    frequency_hz: 200.0,
+                    gain_db: -62.0,
+                },
+            ])
+            .unwrap(),
+            level_dbfs: -50.0,
+            peak: 0.01,
+            clipped: false,
+            duration_s: 2.0,
+            blocks: 10,
+            sample_rate: 48_000,
+            fft_size: 16_384,
+            config: MeasurementConfig::default(),
+            captured_epoch_s: 1,
+            calibration: None,
+        };
+
+        let shifted = floor.shifted_db(3.0);
+
+        assert_eq!(shifted.level_dbfs, -47.0);
+        assert_eq!(shifted.bands.points[0].gain_db, -57.0);
+        assert_eq!(shifted.bands.points[1].gain_db, -59.0);
+        assert_eq!(
+            floor.bands.points[0].gain_db, -60.0,
+            "the stored floor is not mutated"
+        );
+    }
 
     fn frame(db: f64, seq: u64) -> SpectrumFrame {
         let freqs = hires_frequencies();
