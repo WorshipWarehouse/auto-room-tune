@@ -6474,6 +6474,60 @@ mod tests {
     }
 
     #[test]
+    fn the_automatic_gain_step_opens_the_write_gate() {
+        let (wing, commands) = WingService::recording();
+        let mut app = test_app_with_wing(wing);
+        app.settings.measurement_source = MeasurementSource::WingNetwork;
+        app.rta_frame = Some(rta_band_frame(1));
+        app.rta_last_seen = Some(Instant::now());
+        app.begin_auto_tune();
+        let run_id = app.auto_run.as_ref().expect("automatic run").id;
+        let previous = OscillatorState {
+            index: 1,
+            mode: "PINK".into(),
+            frequency_hz: 1_000.0,
+            level_db: -20.0,
+            muted: true,
+            channel_mode: "MAIN".into(),
+        };
+        app.on_wing_event(WingEvent::AutoPrepared {
+            run_id,
+            result: Ok((measurement_rta(), measurement_rta(), -10.0, previous)),
+        });
+        app.rta_frame = Some(floor_rta_frame(1));
+        app.rta_last_seen = Some(Instant::now());
+        for seq in 1..=50u64 {
+            app.on_rta_frame(floor_rta_frame(seq));
+            if !matches!(app.measure_state, MeasureState::PreFloorCapturing { .. }) {
+                break;
+            }
+        }
+        let _: Vec<_> = commands.try_iter().collect();
+        // Starting the tone after the floor closed the write gate; the gain
+        // phase runs after that, so its preamp step has to open it again or the
+        // worker answers "writes are disabled" and the run aborts.
+        app.auto_run.as_mut().expect("automatic run").settle_until = None;
+        app.rta_frame = Some(floor_rta_frame(60));
+        app.rta_last_seen = Some(Instant::now());
+
+        app.tick_auto_tune();
+
+        let sent: Vec<_> = commands.try_iter().collect();
+        let gain_at = sent
+            .iter()
+            .position(|command| matches!(command, WingCommand::SetInputGain { .. }))
+            .expect("the gain phase steps the preamp");
+        assert!(
+            matches!(sent[gain_at - 1], WingCommand::EnableWrites(true)),
+            "the gain step opens the write gate"
+        );
+        assert!(
+            matches!(sent[gain_at + 1], WingCommand::EnableWrites(false)),
+            "the gain step closes the write gate again"
+        );
+    }
+
+    #[test]
     fn an_automatic_pass_rescales_the_floor_instead_of_capturing_a_new_one() {
         let (wing, commands) = WingService::recording();
         let mut app = test_app_with_wing(wing);
