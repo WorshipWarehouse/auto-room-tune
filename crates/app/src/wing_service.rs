@@ -17,7 +17,7 @@ use storage::PairSide;
 use wing_controller::{
     ConsoleIdentity, Destination, DiscoveredConsole, GeqSlot, GeqWriteReceipt, InsertInfo,
     InsertPoint, IsolationSnapshot, LibwingTransport, OscillatorState, RtaConfig, RtaFrame,
-    StripInfo, WingController, WingError, WingTransport,
+    StripInfo, WingController, WingError, WingTransport, INPUT_GAIN_TOLERANCE_DB,
 };
 
 #[derive(Clone, Debug)]
@@ -2009,7 +2009,9 @@ fn run_balance(
             previous_gain: gain_before,
         });
         if let Some(expected) = expected_input_gain {
-            if (input_gain - expected).abs() > 0.26 {
+            // A console step of slack: the stored gain is already the right one
+            // when the request differs only by the console's own quantization.
+            if (input_gain - expected).abs() > INPUT_GAIN_TOLERANCE_DB {
                 gain_touched = true;
                 input_gain =
                     set_input_gain_safely(controller, oscillator, input_channel, expected)?;

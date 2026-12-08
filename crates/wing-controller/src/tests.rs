@@ -7,6 +7,38 @@ fn controller() -> WingController<MockTransport> {
     c
 }
 
+#[test]
+fn a_quantized_preamp_write_is_not_a_failed_write() {
+    // The WING stores a whole-decibel gain grid at high gain: ask for 39.5 dB
+    // and it holds 40.0 dB. That is a correct write, not a verification error.
+    let mut c = WingController::new(MockTransport::standard());
+    c.connect("192.0.2.10").unwrap();
+    c.transport_mut().quantize_input_gain(1.0);
+    c.set_writes_enabled(true);
+
+    let gain = c
+        .set_input_gain(1, 39.5)
+        .expect("a one-step quantization must verify");
+    assert_eq!(gain, 40.0, "the read-back value is the real gain");
+}
+
+#[test]
+fn a_preamp_write_the_console_ignores_still_fails() {
+    let mut c = WingController::new(MockTransport::standard());
+    c.connect("192.0.2.10").unwrap();
+    let id = c
+        .transport_mut()
+        .node_id("/ch/1/in/set/$g")
+        .expect("the preamp gain node");
+    c.transport_mut().fail_readback_after_write(id);
+    c.set_writes_enabled(true);
+
+    assert!(
+        c.set_input_gain(1, 30.0).is_err(),
+        "a read-back outside one console step is still a failed write"
+    );
+}
+
 fn proposal(changes: &[(usize, f64)]) -> GeqState {
     let mut state = GeqState::default();
     for &(band, gain) in changes {

@@ -39,6 +39,11 @@ use serde::{Deserialize, Serialize};
 pub const CHANNEL_PROBE_MAX: u8 = 48;
 pub const FX_SLOT_COUNT: u8 = 16;
 const READ_TOLERANCE_DB: f64 = 0.13;
+/// One step of the console's preamp-gain grid. The WING snaps a half-decibel
+/// request to its own resolution and reports the value it actually holds
+/// (39.5 dB was read back as 40.0 dB), so a gain write is verified to within
+/// one step and the read-back value is what callers use.
+pub const INPUT_GAIN_TOLERANCE_DB: f64 = 0.51;
 
 #[derive(Debug, thiserror::Error)]
 pub enum WingError {
@@ -1487,7 +1492,10 @@ impl<T: WingTransport> WingController<T> {
         }
         let gain = ((gain_db * 2.0).round() / 2.0).clamp(-3.0, 45.5);
         let id = self.id_of(&format!("/ch/{channel}/in/set/$g"))?;
-        self.write_float_verified(id, gain, 0.26, "input preamp gain")?;
+        // The console quantizes the gain to its own grid, so a write that lands
+        // within one step of the request is a success; refusing it made every
+        // automatic gain move above the console's half-decibel range fail.
+        self.write_float_verified(id, gain, INPUT_GAIN_TOLERANCE_DB, "input preamp gain")?;
         self.read_input_gain(channel)
     }
 

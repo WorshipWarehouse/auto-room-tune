@@ -19,6 +19,9 @@ pub struct MockTransport {
     children: HashMap<i32, Vec<NodeDefInfo>>,
     next_id: i32,
     pub writes: Vec<(i32, NodeValue)>,
+    /// Grid a real console snaps preamp-gain writes to, in dB. The WING does
+    /// not hold every half-decibel step at high gain.
+    input_gain_step_db: Option<f64>,
     /// Return a deliberately wrong value for the read-back that follows a
     /// write of this id. Reads before the write are unaffected.
     fail_after_write: Option<i32>,
@@ -42,6 +45,7 @@ impl MockTransport {
             children: HashMap::new(),
             next_id: 1000,
             writes: Vec::new(),
+            input_gain_step_db: None,
             fail_after_write: None,
             pending_readback_failure: None,
             scanned: Vec::new(),
@@ -316,6 +320,29 @@ impl MockTransport {
         self.names[&format!("/bus/1/eq/{}", geq::PIA_BAND_PARAMS[band])]
     }
 
+    /// Make preamp-gain writes snap to `step_db`, emulating firmware that
+    /// keeps a coarser gain grid than the half-decibel request.
+    pub fn quantize_input_gain(&mut self, step_db: f64) {
+        self.input_gain_step_db = Some(step_db);
+    }
+
+    /// What the console actually keeps after a float write: preamp gain is
+    /// snapped to the emulated gain grid when one is configured.
+    fn console_value(&self, id: i32, value: f64) -> f64 {
+        let Some(step_db) = self.input_gain_step_db else {
+            return value;
+        };
+        let is_preamp_gain = self
+            .names
+            .iter()
+            .any(|(path, node)| *node == id && path.ends_with("/in/set/$g"));
+        if is_preamp_gain {
+            (value / step_db).round() * step_db
+        } else {
+            value
+        }
+    }
+
     pub fn fail_readback_after_write(&mut self, id: i32) {
         self.fail_after_write = Some(id);
     }
@@ -373,7 +400,8 @@ impl WingTransport for MockTransport {
 
     fn write_float(&mut self, id: i32, value: f64) -> Result<(), WingError> {
         self.writes.push((id, NodeValue::Float(value)));
-        self.values.insert(id, NodeValue::Float(value));
+        let stored = self.console_value(id, value);
+        self.values.insert(id, NodeValue::Float(stored));
         if self.fail_after_write == Some(id) {
             self.fail_after_write = None;
             self.pending_readback_failure = Some(id);
