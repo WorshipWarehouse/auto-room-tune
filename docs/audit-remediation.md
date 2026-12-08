@@ -32,7 +32,7 @@ average, and the README/UI no longer claim room correction or system alignment.
 | P1-4 | Verification failure could leave the applied correction live | **PARTIAL** | The controller already rolls back written bands and trim and reports rollback failure; the app now keeps a journal and a recovery snapshot if the outcome is unknown. A forced rollback-failure test and an app-level automatic restore are still missing. |
 | P1-5 | Oscillator mode/frequency not restored | **IMPLEMENTED / PARTIAL TEST** | `PrepareAuto` captures the full `OscillatorState`; the normal exit path and the cancelled-prepare path restore mode, frequency and level, then mute. Unit test: `accepted_preparation_enters_gain_setup`. A mock-console test of the cancelled path is still missing. |
 | P1-6 | Measurement confidence insufficient | **PARTIAL** | Added calibration provenance, clipping, source-specific phantom/USB preflight, native-grid calibration, actual inter-frame timing, and existing stability/level/loopback checks. The preflight flags reset on every launch, on console reconnect, and on source/device/channel changes; USB capture must report the selected device and channel before measuring. Still missing: signal-off noise floor, per-band SNR, run-to-run repeatability, spatial coverage and a confidence score. Do not claim coherence. |
-| P1-7 | Product claimed room correction/system alignment | **FIXED (claims)** | README and UI now say tonal balance; a “What this measures — and what it does not” section names the missing phase/IR/coherence/alignment capabilities. A full claim audit of every label is still worth a second pass. |
+| P1-7 | Product claimed room correction/system alignment | **FIXED (claims)** | README/UI say tonal balance and magnitude response; a “What this measures — and what it does not” section names the missing phase/IR/coherence/alignment capabilities. The stale screenshot and “leave the room” claims were removed, not merely relabelled. Remaining “room” words describe the physical space, not a correction promise. |
 | P1-8 | `app` god-crate; workflow not headless | **NOT STARTED** | No extraction yet. The auto state machine remains in `auto_tune.rs` and the app layer. |
 | P1-9 | Review is not the complete trust centerpiece | **NOT STARTED** | Review still lacks per-band explanation, confidence, snapshot summary and explicit tradeoffs. |
 | P1-10 | Three competing navigation models | **PARTIAL** | Labels were aligned to “Tonal tune”, but the step rail, tabs and workflow shortcuts still coexist. |
@@ -86,11 +86,25 @@ average, and the README/UI no longer claim room correction or system alignment.
 | G7 Independent acoustic validation | **BLOCKED** | No WING, microphone, loudspeaker or independent analyzer. |
 | G8 Release engineering | **PARTIAL** | CI, fmt, clippy, tests, selftest, release build; no HIL, UI regression, performance budget, soak/crash suite or signed/notarized release verification. |
 
-## Verification run
+## Verification evidence
 
-Commands and expected results are recorded in the final remediation report.
-Hardware, acoustic and real-user UI checks are explicitly **not** evidence in
-this matrix.
+Source remediation commit: `66c6ff5` (2026-12-07).
+
+```text
+cargo fmt --all -- --check                         clean
+cargo clippy --workspace --all-targets -- -D warnings
+                                                   clean
+cargo test --workspace                             157 passed, 0 failed
+cargo run -p wing-autoeq -- --selftest             PASS (1.47 dB)
+cargo build --workspace --release                  success
+scripts/package_macos.sh                           success (ad-hoc)
+```
+
+The packaged `outputs/WING AutoEQ.app` was rebuilt from the same source and its
+usage string now says “measure magnitude response.” It is ad-hoc signed, not
+notarized. Hardware, acoustic and real-user UI checks are explicitly **not**
+evidence in this matrix; no WING, microphone, loudspeaker, analyzer or human
+usability session was available.
 
 ## Next work, in dependency order
 
