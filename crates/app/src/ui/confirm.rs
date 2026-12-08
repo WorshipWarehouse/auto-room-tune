@@ -3,6 +3,15 @@ use crate::*;
 use eframe::egui;
 use egui::*;
 
+/// Operator-facing counts read "1 band" / "4 bands"; never "band(s)".
+fn plural(n: usize) -> &'static str {
+    if n == 1 {
+        ""
+    } else {
+        "s"
+    }
+}
+
 impl AutoEqApp {
     pub(crate) fn confirm_modal(&mut self, ctx: &egui::Context) {
         let Some(confirm) = self.confirm.clone() else {
@@ -10,7 +19,9 @@ impl AutoEqApp {
         };
         let mut accept = false;
         let mut cancel = false;
-        egui::Window::new("Before we start")
+        // A neutral header: this frame carries every confirmation, not just
+        // the ones that start a measurement.
+        egui::Window::new("Confirm")
             .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
             .collapsible(false)
             .resizable(false)
@@ -168,16 +179,18 @@ impl AutoEqApp {
                             .size(15.0),
                     );
                     ui.add_space(6.0);
-                    ui.label(
-                        RichText::new(
-                            "The applied per-side trim has not changed. Keep the microphone at the \
-                             center seat and rerun the same left/right sweep. The new result replaces \
-                             the previous confirmation. The same test noise will play, and the WING \
-                             RTA is temporarily repointed at the measurement input until the sweep \
-                             finishes. The baseline preamp gain is restored first if it changed.",
-                        )
-                        .size(11.5)
-                        .color(TEXT),
+                    body_text(
+                        ui,
+                        "The applied per-side trim has not changed. Keep the microphone at the \
+                         center seat and rerun the same left/right sweep.",
+                    );
+                    ui.add_space(6.0);
+                    hint(
+                        ui,
+                        "The new result replaces the previous confirmation. The same test noise \
+                         plays again, and the WING RTA stays pointed at the measurement input until \
+                         the sweep finishes. The baseline preamp gain is restored first if it \
+                         changed.",
                     );
                     ui.add_space(10.0);
                     ui.horizontal(|ui| {
@@ -302,34 +315,49 @@ impl AutoEqApp {
                 }
                 Confirm::ApplyEq => {
                     let p = self.proposal.as_ref();
+                    let pia = self.geq_slot == Some(crate::PIA_SLOT);
                     ui.label(
-                        RichText::new(if self.geq_slot == Some(crate::PIA_SLOT) {
+                        RichText::new(if pia {
                             "Write the PIA 560 correction?"
                         } else {
                             "Write the GEQ to the console?"
                         })
-                            .strong()
-                            .size(15.0),
+                        .strong()
+                        .size(15.0),
                     );
                     ui.add_space(6.0);
                     if let Some(p) = p {
+                        // The built-in EQ has no insert, so naming an insert
+                        // point there would describe a signal path that does
+                        // not exist.
+                        let through = match (self.destination, pia) {
+                            (Some(dest), true) => format!("{dest}'s built-in PIA 560 EQ"),
+                            (Some(dest), false) => format!("{dest} {}", self.insert_point),
+                            (None, _) => "the selected EQ".into(),
+                        };
                         ui.label(
                             RichText::new(format!(
-                                "{} band(s) will change through {} {}. Maximum boost {:+.2} dB, \
-                                 maximum cut {:+.2} dB.",
+                                "{} band{} will change through {through}.",
                                 p.bands_changed,
-                                self.destination
-                                    .map(|d| d.to_string())
-                                    .unwrap_or_else(|| "destination".into()),
-                                self.insert_point,
-                                p.max_boost_used_db,
-                                p.max_cut_used_db
+                                plural(p.bands_changed),
                             ))
                             .size(12.0)
                             .color(TEXT),
                         );
                         for warning in &p.warnings {
                             ui.label(RichText::new(format!("⚠ {warning}")).size(11.0).color(WARN));
+                        }
+                        // When a warning already names the limit, repeating the
+                        // largest cut or boost underneath it just reads twice.
+                        if !p.warnings.iter().any(|w| w.contains("limit was reached")) {
+                            ui.label(
+                                RichText::new(format!(
+                                    "Maximum boost {:+.2} dB, maximum cut {:+.2} dB.",
+                                    p.max_boost_used_db, p.max_cut_used_db
+                                ))
+                                .size(11.0)
+                                .color(MUTED),
+                            );
                         }
                     }
                     ui.add_space(6.0);
@@ -375,31 +403,50 @@ impl AutoEqApp {
                     point,
                     note,
                 } => {
-                    ui.label(RichText::new("Restore this GEQ?").strong().size(15.0));
+                    ui.label(
+                        RichText::new(if *slot == crate::PIA_SLOT {
+                            "Restore the PIA 560 EQ?"
+                        } else {
+                            "Restore this GEQ?"
+                        })
+                        .strong()
+                        .size(15.0),
+                    );
                     ui.add_space(6.0);
+                    // The snapshot's note identifies what is being restored, so
+                    // it sits above the console detail and at secondary weight.
+                    ui.label(RichText::new(note).size(TYPE_SMALL).color(MUTED));
+                    ui.add_space(6.0);
+                    let non_flat = state
+                        .gains_db
+                        .iter()
+                        .filter(|g| g.abs() > 0.125)
+                        .count();
+                    let via = if *slot == crate::PIA_SLOT {
+                        format!("{destination} built-in EQ")
+                    } else {
+                        format!("{destination} {point}")
+                    };
                     ui.label(
                         RichText::new(format!(
-                            "{note}\n{} via {destination} {point}\n{} · {} non-flat band(s) · trim \
-                             {:+.2} dB",
+                            "{} via {via}\n{} · {non_flat} non-flat band{} · trim {:+.2} dB",
                             if *slot == crate::PIA_SLOT {
                                 "built-in PIA 560".to_string()
                             } else {
                                 format!("FX{slot}")
                             },
                             state.kind.label(),
-                            state.gains_db.iter().filter(|g| g.abs() > 0.125).count(),
+                            plural(non_flat),
                             state.trim_db
                         ))
                         .size(12.0)
                         .color(TEXT),
                     );
-                    ui.label(
-                        RichText::new(
-                            "The restore re-reads the slot, writes the snapshot's bands and output \
-                             trim, and verifies both.",
-                        )
-                        .size(10.5)
-                        .color(MUTED),
+                    ui.add_space(6.0);
+                    hint(
+                        ui,
+                        "The restore re-reads the GEQ, writes the snapshot's bands and output \
+                         trim, and verifies both.",
                     );
                     ui.add_space(10.0);
                     ui.horizontal(|ui| {

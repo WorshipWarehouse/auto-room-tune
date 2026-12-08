@@ -686,6 +686,14 @@ fn main() -> eframe::Result<()> {
         };
     }
 
+    // Screenshot hook: a smaller display clamps the requested default size,
+    // and resizing a live window can dismiss an open dialog. Debug builds only.
+    #[cfg(debug_assertions)]
+    let inner_size = match std::env::var("WING_AUTOEQ_WINDOW").as_deref() {
+        Ok("min") => [1120.0, 720.0],
+        _ => [1460.0, 960.0],
+    };
+    #[cfg(not(debug_assertions))]
     let inner_size = [1460.0, 960.0];
     // eframe falls back to its own default icon and installs it at runtime,
     // which overrides the bundle icon in the Dock. Supplying the packaged art
@@ -921,7 +929,7 @@ impl AutoEqApp {
         // never inherit a previous session's yes.
         settings.mic_preflight_confirmed = false;
         settings.usb_preflight_confirmed = false;
-        Self::base(
+        let app = Self::base(
             storage,
             settings,
             settings_writable,
@@ -929,7 +937,74 @@ impl AutoEqApp {
             AudioService::spawn(),
             WingService::spawn(),
             brand_icon,
-        )
+        );
+        #[cfg(debug_assertions)]
+        let app = app.debug_hooks();
+        app
+    }
+
+    /// Debug-only QA switches. The stateful confirmations normally need a live
+    /// console, a finished measurement and a queued proposal, so they cannot be
+    /// screenshotted on a desk. `WING_AUTOEQ_CONFIRM=retry|apply|restore` arms
+    /// one with representative values; release builds compile this out.
+    #[cfg(debug_assertions)]
+    fn debug_hooks(mut self) -> Self {
+        let Ok(which) = std::env::var("WING_AUTOEQ_CONFIRM") else {
+            return self;
+        };
+        match which.as_str() {
+            "retry" => self.confirm = Some(Confirm::RetryConfirmation),
+            "apply" => {
+                self.destination = Some(Destination::new(StripKind::Bus, 2));
+                self.insert_point = InsertPoint::Post;
+                self.geq_slot = Some(3);
+                let current = GeqState::flat(geq::GeqType::TrueCurve);
+                let mut proposed = current.clone();
+                for (band, gain) in [(4, -3.0), (6, 2.0), (7, -4.5), (13, 1.5)] {
+                    proposed.gains_db[band] = gain;
+                }
+                self.proposal = Some(EqProposal {
+                    current,
+                    proposed,
+                    delta_db: [0.0; geq::BAND_COUNT],
+                    prediction: Vec::new(),
+                    measured: Vec::new(),
+                    target: Vec::new(),
+                    frequencies: Vec::new(),
+                    rms_error_before_db: 4.2,
+                    rms_error_after_db: 1.6,
+                    max_boost_used_db: 2.0,
+                    max_cut_used_db: -4.5,
+                    bands_changed: 4,
+                    blocked_bands: Vec::new(),
+                    warnings: vec![
+                        "The -4.5 dB cut limit was reached.".into(),
+                        "Deep null detected; boost is blocked at 315 Hz. Fix the acoustic \
+                         cause (placement, crossover, polarity) rather than forcing it with EQ."
+                            .into(),
+                    ],
+                    needs_second_pass: false,
+                    config: OptimizerConfig::default(),
+                });
+                self.confirm = Some(Confirm::ApplyEq);
+            }
+            "restore" => {
+                let mut state = GeqState::flat(geq::GeqType::TrueCurve);
+                for (band, gain) in [(3, -3.0), (5, 2.5), (11, -1.5)] {
+                    state.gains_db[band] = gain;
+                }
+                state.trim_db = -1.5;
+                self.confirm = Some(Confirm::Restore {
+                    slot: 3,
+                    state,
+                    destination: Destination::new(StripKind::Bus, 2),
+                    point: InsertPoint::Post,
+                    note: "Undo the last GEQ write".into(),
+                });
+            }
+            _ => {}
+        }
+        self
     }
 
     /// Build the app state around already-constructed services. Tests use this
