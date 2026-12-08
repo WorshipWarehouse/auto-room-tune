@@ -7,17 +7,17 @@ cd wing-autoeq
 cargo test --workspace
 ```
 
-Current result: **141 passed, 0 failed**.
+Current result: **157 passed, 0 failed**.
 
 | Area | Tests | What is covered |
 |---|---:|---|
-| `app` | 46 | measurement routing binding; center-match state transitions, trim plans and self-validating confirmation; reference-mic gain normalization (manual and center match); apply-versus-restore completion semantics; WING USB device detection; PIA destination validation; permission-state mapping; capture-error classification; WING RTA-to-spectrum conversion; automatic-tune preparation, phase transitions, completion rules and pass bounds |
+| `app` | 49 | measurement routing binding; center-match state transitions, trim plans and self-validating confirmation; reference-mic gain normalization (manual and center match); apply-versus-restore completion semantics; WING USB device detection; PIA destination validation; permission-state mapping; capture-error classification; WING RTA-to-spectrum conversion; automatic-tune preparation, phase transitions, completion rules and pass bounds |
 | `audio-engine` unit | 5 | weighting, IEC bands, FFT analyser, calibration |
 | `audio-engine` parity | 3 | 31 bands, 240 hires points, A/B/C/Z vs C++ |
 | `geq` | 11 | centres, quantisation, flatness, cascade, influence matrix, TRU, PIA 560 ten-band mapping |
 | `measurement` | 16 | calibration, quality, averaging, normalisation, sessions |
-| `optimizer` | 14 | error metrics, smoothing, limits, nulls, prediction, PIA active-band constraint |
-| `storage` | 12 | settings, curves, measurements, snapshots, pair profiles, atomic files, IDs |
+| `optimizer` | 23 | error metrics, smoothing, limits, nulls, prediction, PIA active-band constraint |
+| `storage` | 16 | settings, curves, measurements, snapshots, pair profiles, atomic files, IDs |
 | `target-curves` | 8 | interpolation, CSV, validation, editing |
 | `wing-controller` | 26 | mock discovery, inventory, GEQ mapping, built-in PIA 560 read/write, PIA without an output gain, read-only gate, stale-state refusal for apply/restore, verified writes, trim writes, rollback, oscillator, RTA decoding |
 
@@ -59,14 +59,11 @@ live connectivity.
 
 - No physical WING was connected.
 - No real microphone or loudspeaker measurement was taken.
-- The GUI was launched and all five pages (**Room tune**, **Connect**, **Measure**,
-  **Review**, **History**) were visually inspected at 1120×720 and 1460×960
-  content sizes. The larger pass used a temporary 1680×1050 display mode and
-  auto-hidden Dock; both were restored. The console rail, numbered sidebar,
-  automatic-tune hero, status tiles, three-step setup wizard and empty states
-  were checked. Populated
-  result states, dialogs, scrolling, target editing and target dragging remain
-  unverified.
+- The GUI was **not** visually inspected after the tonal-balance, USB-preflight,
+  recovery-card and disconnect-warning changes. Older screenshots in
+  `docs/screenshots/` predate them and are not current validation evidence.
+  Populated result states, dialogs, scrolling, target editing, target dragging
+  and the new recovery controls remain unverified.
 - Target-point dragging was compiled but not exercised.
 - No Developer ID-signed or notarised `.app` has been produced or verified. The
   release workflow and packaging script exist, but the signing secrets are not
@@ -168,8 +165,9 @@ trusting AutoEQ output.
 - [ ] Confirm early stop when the response is within 1 dB RMS or stops improving.
 - [ ] Confirm the RTA source/decay and oscillator mute are restored on success,
   on Stop, on a write failure and on a lost connection.
-- [ ] Confirm the macOS notification arrives and the app state shows the final
-  result when the operator is in another room.
+- [ ] Confirm the macOS notification arrives while the operator is at the
+  console; there is no console-side dead-man switch yet, so do not leave the
+  write unattended.
 
 ### 8. Center match and speaker balance
 

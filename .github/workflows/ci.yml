@@ -1,0 +1,56 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main, master]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: Format, lint, test, self-test, release build
+    runs-on: macos-14
+    timeout-minutes: 45
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Formatting
+        run: cargo fmt --all -- --check
+
+      - name: Clippy (warnings are errors)
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+
+      - name: Workspace tests
+        run: cargo test --locked --workspace --all-targets
+
+      - name: DSP and optimizer self-test
+        run: cargo run --locked -p wing-autoeq -- --selftest
+
+      - name: Release build
+        run: cargo build --locked --workspace --release
+
+      - name: Dependency tree snapshot
+        run: cargo tree --locked --workspace --edges normal > cargo-tree.txt
+
+      - name: Upload dependency snapshot
+        uses: actions/upload-artifact@v4
+        with:
+          name: cargo-tree
+          path: cargo-tree.txt
+          if-no-files-found: error

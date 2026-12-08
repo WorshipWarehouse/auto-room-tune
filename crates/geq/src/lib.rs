@@ -62,20 +62,15 @@ pub const PIA_BAND_LABELS: [&str; PIA_BAND_COUNT] = [
     "31", "63", "125", "250", "500", "1k", "2k", "4k", "8k", "16k",
 ];
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum GeqType {
+    #[default]
     #[serde(rename = "STD")]
     Standard,
     #[serde(rename = "TRU")]
     TrueCurve,
     #[serde(rename = "PIA")]
     Pia560,
-}
-
-impl Default for GeqType {
-    fn default() -> Self {
-        GeqType::Standard
-    }
 }
 
 impl GeqType {
@@ -183,9 +178,7 @@ impl GeqState {
     pub fn clamp(&mut self) {
         let active = self.kind.band_indices();
         for (i, g) in self.gains_db.iter_mut().enumerate() {
-            if !g.is_finite() {
-                *g = 0.0;
-            } else if !active.contains(&i) {
+            if !g.is_finite() || !active.contains(&i) {
                 *g = 0.0;
             } else {
                 *g = g.clamp(self.kind.min_gain_db(), self.kind.max_gain_db());

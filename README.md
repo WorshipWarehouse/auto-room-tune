@@ -1,23 +1,26 @@
 # WING AutoEQ
 
-**Wireless, automated room tuning for Behringer WING consoles.**
+**Wireless, automated tonal balance for Behringer WING consoles.**
 
 [![Platform: macOS 11+](https://img.shields.io/badge/platform-macOS%2011%2B-lightgrey.svg)](#requirements)
 [![Rust 1.85+](https://img.shields.io/badge/rust-1.85%2B-orange.svg)](#build-from-source)
 [![License: GPL-3.0-only](https://img.shields.io/badge/license-GPL--3.0--only-blue.svg)](LICENSE)
 
 WING AutoEQ turns a Behringer WING and a measurement microphone into a guided
-room-correction system. The console plays pink noise, streams its own 120-band
+tonal-balance assistant. The console plays pink noise, streams its own 120-band
 RTA to a Mac over Ethernet or Wi-Fi, and the app writes a constrained 31-band
 FX GEQ or ten-band built-in PIA 560 correction — with a snapshot, a single
 confirmation for the automatic run, and a read-back of every band.
 
 The microphone plugs into the WING, not the Mac. The default path needs no USB
 cable, no audio interface, and no macOS microphone permission. The app never
-changes console routing, and an automatic run can finish while the operator is
-elsewhere in the building.
+changes console routing. An automatic run still requires an operator at the
+console: there is no console-side dead-man switch or validated watchdog yet, so
+do not leave a write unattended.
 
-![WING AutoEQ Room tune screen](docs/screenshots/start-1460.png)
+> Screenshots in `docs/screenshots/` predate the tonal-balance remediation and do
+> not show the current USB preflight, recovery card or wording. Regenerate them
+> before using screenshots as release evidence.
 
 > **Project status:** the measurement, automatic-tune, speaker-balance, write and
 > verification paths are implemented and covered by software tests, but this
@@ -43,12 +46,13 @@ elsewhere in the building.
 
 ## What it does
 
-- **Automatic room tune.** One confirmation arms a complete run: set the mic
-  preamp gain and test-noise level, measure the room, solve a correction,
+- **Automatic tonal tune.** One confirmation arms a complete run: set the mic
+  preamp gain and test-noise level, measure the system's magnitude response,
+  solve a correction,
   snapshot the GEQ, write it, and re-measure to verify. The run ends when the
   response is within 1 dB RMS of the target, when it stops improving, or at the
-  pass limit. It then returns the console RTA and oscillator to their previous
-  state and posts a macOS notification.
+  pass limit. It restores the console RTA and oscillator settings, leaves the
+  oscillator muted, and posts a macOS notification.
 - **Wireless measurement.** The WING's native 120-band RTA is streamed over the
   network while the app temporarily points the RTA at the reference-mic input.
   Signal level, stability and electrical-loopback checks run before a
@@ -76,6 +80,18 @@ elsewhere in the building.
 - **Safe by default.** Console writes stay gated until a change is confirmed. A
   snapshot is mandatory before the first write, and a failed verification
   attempts to roll back every written band and reports any failure.
+
+## What this measures — and what it does not
+
+This is a **magnitude-response tonal-balance assistant**. It measures the
+one-twelfth-octave magnitude response at one microphone position, compares it
+with a target, and proposes a conservative GEQ/PIA correction.
+
+It does **not** measure phase, impulse response, coherence, propagation delay,
+polarity, crossover alignment or a full spatial average. It is not a complete
+room-correction or system-alignment tool, and a flatter magnitude curve is not
+proof of a better-sounding room. Those capabilities require a dual-channel
+transfer-function engine and independent acoustic validation.
 
 ## How it works
 
@@ -150,7 +166,8 @@ build when the repository signing secrets are configured.
 
 ## Before you start
 
-The app corrects an existing WING GEQ; it does not create one. Prepare the
+The app applies a tonal correction to an existing WING GEQ; it does not create
+one. Prepare the
 console once before the first run:
 
 - **Standard path:** load a 31-band GEQ into an FX slot and insert it on the
@@ -182,15 +199,19 @@ console once before the first run:
    insert point and GEQ FX slot, then **Read GEQ**. Pick **Flat response** or a
    saved curve as the goal. **Edit target…** opens the curve editor.
 4. **Place the microphone** where people sit, then press **Start automatic
-   tune** on **Room tune** or **Measure** and confirm. The app handles gain,
+   tune** on **Tonal tune** or **Measure** and confirm. The app handles gain,
    noise, measurement, correction and verification.
    For a manual wireless measurement, the app trims the WING reference-mic
    preamp in 3 dB steps toward the healthy input window (raising a quiet mic,
    lowering a hot one) and restores the previous gain if the run is stopped or
    fails; the automatic run normalizes gain the same way.
-5. **Leave the room if you like.** A macOS notification is posted when the run
-   finishes. Stop it at any time with **Stop automatic tune** on **Room tune** or
-   **Measure**; the test noise stops immediately and the RTA is restored.
+5. **Stay with the console.** A macOS notification is posted when the run
+   finishes, but there is no console-side dead-man switch or validated watchdog
+   yet; do not leave an automatic write unattended. Stop it at any time with
+   **Stop automatic tune** on **Tonal tune** or **Measure**. The test noise stops
+   immediately. If a GEQ write is in progress, the RTA and preamp are restored
+   only after the verified write completes, so Stop cannot claim safety while
+   bands are still being written.
    **Review** then shows the measured, goal and predicted responses and exactly
    what was written.
 6. **Check or undo.** **History** holds every measurement, correction and
@@ -293,8 +314,10 @@ measurement, apply, verify, rollback and restore flows.
 back, RTA metering and scaling on a real WING, gain staging with a physical
 microphone, write timing, the exact GEQ filter behavior (`STD` Q and `TRU`
 interpolation are design assumptions), and the automatic tune running end to end
-against a console. Speaker balance is a relative level check at one microphone
-position, not an SPL calibration.
+against a console. Phantom power and the selected input identity are not yet
+verified by the app, and the input-meter clipping ceiling is provisional until
+the WING protocol profile is characterized. Speaker balance is a relative level
+check at one microphone position, not an SPL calibration.
 
 The physical-console acceptance plan, including read-only, oscillator,
 measurement, GEQ, write and acoustic passes, is in
@@ -315,6 +338,8 @@ in [DEVELOPMENT.md](DEVELOPMENT.md).
   was redesigned.
 - [docs/release.md](docs/release.md) — Developer ID signing, notarisation and
   Gatekeeper verification.
+- [docs/audit-remediation.md](docs/audit-remediation.md) — audit-to-code
+  traceability, gate status and remaining hardware work.
 
 ## License
 

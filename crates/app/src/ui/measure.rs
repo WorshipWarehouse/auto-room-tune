@@ -12,7 +12,7 @@ impl AutoEqApp {
             "Step 2 · listen to the room",
             "Measure & tune",
             if self.wants_rta() {
-                "The WING plays pink noise and streams its RTA to this Mac over the network. No USB cable and no one needs to stay in the room."
+                "The WING plays pink noise and streams its RTA to this Mac over the network. No USB cable. Stay with the console while a write is in progress; there is no console-side dead-man switch yet."
             } else {
                 "The WING plays pink noise while its USB microphone input captures the room."
             },
@@ -647,11 +647,12 @@ impl AutoEqApp {
             {
                 self.confirm = Some(Confirm::Balance);
             }
-            if (baseline.is_some() || confirmation.is_some()) && !pending_trim {
-                if ui.small_button("Start a new match").clicked() {
-                    self.clear_pair_match();
-                    self.balance_result = None;
-                }
+            if (baseline.is_some() || confirmation.is_some())
+                && !pending_trim
+                && ui.small_button("Start a new match").clicked()
+            {
+                self.clear_pair_match();
+                self.balance_result = None;
             }
             if self.routed_channels.is_empty() {
                 ui.label(

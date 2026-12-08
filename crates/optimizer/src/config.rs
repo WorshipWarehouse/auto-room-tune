@@ -90,7 +90,7 @@ impl OptimizerConfig {
         {
             return Err("normalisation band is invalid".into());
         }
-        if !(self.null_boost_limit_db <= self.max_boost_db) {
+        if self.null_boost_limit_db > self.max_boost_db {
             return Err("null boost limit cannot exceed maximum boost".into());
         }
         Ok(())
@@ -113,14 +113,20 @@ mod tests {
 
     #[test]
     fn rejects_unsafe_ranges() {
-        let mut c = OptimizerConfig::default();
-        c.max_boost_db = 20.0;
+        let c = OptimizerConfig {
+            max_boost_db: 20.0,
+            ..OptimizerConfig::default()
+        };
         assert!(c.validate().is_err());
-        c = OptimizerConfig::default();
-        c.max_cut_db = 2.0;
+        let c = OptimizerConfig {
+            max_cut_db: 2.0,
+            ..OptimizerConfig::default()
+        };
         assert!(c.validate().is_err());
-        c = OptimizerConfig::default();
-        c.freq_min = 10.0;
+        let c = OptimizerConfig {
+            freq_min: 10.0,
+            ..OptimizerConfig::default()
+        };
         assert!(c.validate().is_err());
     }
 }

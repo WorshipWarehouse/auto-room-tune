@@ -96,9 +96,18 @@ impl AutoEqApp {
                             self.ok("Connecting to the WING…");
                         }
                     }
-                    if self.identity.is_some() && ui.add(egui::Button::new("Disconnect")).clicked()
-                    {
-                        self.wing.send(WingCommand::Disconnect);
+                    if self.identity.is_some() {
+                        let can_disconnect = !self.run_active();
+                        if ui
+                            .add_enabled(can_disconnect, egui::Button::new("Disconnect"))
+                            .on_hover_text(
+                                "Restores the RTA and preamp before closing the session. Stop the \
+                                 current action first.",
+                            )
+                            .clicked()
+                        {
+                            self.disconnect_console();
+                        }
                     }
                     if ui
                         .add(egui::Button::new("Discover"))
@@ -236,9 +245,13 @@ impl AutoEqApp {
                             );
                         } else {
                             self.settings.measurement_source = source;
+                            self.settings.mic_preflight_confirmed = false;
+                            self.settings.usb_preflight_confirmed = false;
                             self.persist_settings();
                             if source == MeasurementSource::WingNetwork {
                                 self.restart_rta_stream();
+                            } else if self.audio_status.running {
+                                let _ = self.audio.tx.send(AudioCommand::Stop);
                             }
                         }
                     }
@@ -284,6 +297,10 @@ impl AutoEqApp {
                                     {
                                         selected_device = Some(device.id.clone());
                                         self.settings.input_channel = 0;
+                                        self.settings.usb_preflight_confirmed = false;
+                                        if self.audio_status.running {
+                                            let _ = self.audio.tx.send(AudioCommand::Stop);
+                                        }
                                     }
                                 }
                             });
@@ -326,6 +343,7 @@ impl AutoEqApp {
                             if ui.small_button("Use WING USB").clicked() {
                                 self.settings.audio_device = Some(wing_id);
                                 self.settings.input_channel = 0;
+                                self.settings.usb_preflight_confirmed = false;
                                 self.persist_settings();
                             }
                         });
@@ -357,6 +375,10 @@ impl AutoEqApp {
                             .changed()
                         {
                             self.settings.input_channel = channel.saturating_sub(1);
+                            self.settings.usb_preflight_confirmed = false;
+                            if self.audio_status.running {
+                                let _ = self.audio.tx.send(AudioCommand::Stop);
+                            }
                         }
                         ui.label(
                             RichText::new(format!("of {channels}"))
@@ -376,6 +398,25 @@ impl AutoEqApp {
                         }
                     });
 
+                    let mut usb_identified = self.settings.usb_preflight_confirmed;
+                    if ui
+                        .add_enabled(
+                            !self.run_active(),
+                            egui::Checkbox::new(
+                                &mut usb_identified,
+                                "The selected USB interface and channel carry the reference mic",
+                            ),
+                        )
+                        .on_hover_text(
+                            "The app cannot read the WING's phantom or input identity over USB; \
+                             this explicit preflight confirmation is required before measuring.",
+                        )
+                        .changed()
+                    {
+                        self.settings.usb_preflight_confirmed = usb_identified;
+                        self.persist_settings();
+                    }
+
                     ui.add_space(4.0);
                     if self.audio_status.running {
                         ui.label(
@@ -389,6 +430,17 @@ impl AutoEqApp {
                             .size(11.0)
                             .color(OK),
                         );
+                        if !self.input_ready() {
+                            ui.label(
+                                RichText::new(
+                                    "Capture is using a different device or channel than the \
+                                     selection above. Stop capture and start it again before \
+                                     measuring.",
+                                )
+                                .size(11.0)
+                                .color(DANGER),
+                            );
+                        }
                     } else if let Some(error) = &self.audio_status.error {
                         ui.label(RichText::new(error).size(11.0).color(DANGER));
                     } else {
@@ -436,6 +488,9 @@ impl AutoEqApp {
                 .on_hover_text("The WING input channel carrying the reference microphone");
             if response.changed() {
                 self.settings.mic_channel = channel as u8;
+                // A different channel is a different input identity; the
+                // previous phantom/identity confirmation no longer applies.
+                self.settings.mic_preflight_confirmed = false;
                 self.persist_settings();
             }
             // Restart once at the end of a drag rather than on every step,
@@ -477,6 +532,27 @@ impl AutoEqApp {
                     .send(WingCommand::ReadInputGain(self.settings.mic_channel));
             }
         });
+        let mut identified = self.settings.mic_preflight_confirmed;
+        if ui
+            .add_enabled(
+                !self.run_active(),
+                egui::Checkbox::new(
+                    &mut identified,
+                    format!(
+                        "Phantom power is on and CH{} is the reference microphone",
+                        self.settings.mic_channel
+                    ),
+                ),
+            )
+            .on_hover_text(
+                "The verified WING property map does not expose a phantom node. The app \
+                 requires this explicit preflight confirmation before it will measure.",
+            )
+            .changed()
+        {
+            self.settings.mic_preflight_confirmed = identified;
+            self.persist_settings();
+        }
         let recent = self
             .rta_last_seen
             .map(|t| t.elapsed() < Duration::from_secs(1))
@@ -763,9 +839,9 @@ impl AutoEqApp {
                     stat(ui, "Target", self.goal_label());
                 });
                 ui.label(
-                    RichText::new(&format!(
+                    RichText::new(format!(
                         "Choose the strip that feeds the PA, then read its {}-band EQ. The app \
-                             never guesses a target and only writes the EQ you select.",
+                         never guesses a target and only writes the EQ you select.",
                         self.correction_band_count()
                     ))
                     .size(10.0)
@@ -980,7 +1056,7 @@ impl AutoEqApp {
                                     }
                                 }
                                 if slot != PIA_SLOT {
-                                    let dest = dest;
+                                    // `dest` is bound by the enclosing pattern.
                                     if ui.add(secondary_button("Verify insert")).clicked() {
                                         if self.run_active() {
                                             self.error(
@@ -1080,7 +1156,7 @@ impl AutoEqApp {
                     self.settings.pair_side.label().to_lowercase()
                 )
             } else {
-                "Finish setup → Tune the room".into()
+                "Finish setup → Tonal tune".into()
             };
             if action_button(ui, self.can_auto_tune(), &finish).clicked() {
                 self.tab = Tab::Start;
@@ -1411,7 +1487,7 @@ impl AutoEqApp {
             });
             ui.label(
                 RichText::new(
-                    "Flat aims for an even room response; a saved target curve shapes it.",
+                    "Flat aims for an even magnitude response; a saved target curve shapes it.",
                 )
                 .size(10.5)
                 .color(MUTED),

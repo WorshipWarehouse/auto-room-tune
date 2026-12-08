@@ -335,7 +335,7 @@ fn choose_config(device: &cpal::Device) -> Result<cpal::SupportedStreamConfig, A
     let default = device.default_input_config().ok();
     if let Some(cfg) = &default {
         if supported_format(cfg.sample_format()) {
-            return Ok(cfg.clone());
+            return Ok(*cfg);
         }
     }
 

@@ -16,7 +16,7 @@ impl AutoEqApp {
                 ui.painter().rect_filled(line, 0.0, BORDER);
                 ui.add_space(10.0);
                 ui.label(
-                    RichText::new("WIRELESS ROOM TUNING")
+                    RichText::new("WIRELESS TONAL BALANCE")
                         .size(9.0)
                         .strong()
                         .color(MUTED),
@@ -94,7 +94,7 @@ impl AutoEqApp {
 
         let mut chosen = None;
         for (tab, step, label) in [
-            (Tab::Start, "◆", "Room tune"),
+            (Tab::Start, "◆", "Tonal tune"),
             (Tab::Setup, "1", "Connect"),
             (Tab::Measure, "2", "Measure"),
             (Tab::Tune, "3", "Review"),

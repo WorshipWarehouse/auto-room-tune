@@ -33,7 +33,7 @@ impl AutoEqApp {
                 );
                 ui.add_space(2.0);
                 ui.label(
-                    RichText::new("Let the app tune the room first")
+                    RichText::new("Let the app tune the tonal balance first")
                         .size(21.0)
                         .strong()
                         .color(TEXT),
@@ -94,7 +94,7 @@ impl AutoEqApp {
                 );
                 ui.add_space(2.0);
                 ui.label(
-                    RichText::new("The room correction is live")
+                    RichText::new("The tonal correction is live")
                         .size(20.0)
                         .strong()
                         .color(TEXT),
@@ -183,7 +183,7 @@ impl AutoEqApp {
             &series,
             0.0,
             0.0,
-            &format!("Room response vs {goal} (dB, normalised)"),
+            &format!("Measured magnitude response vs {goal} (dB, normalised)"),
         );
 
         ui.add_space(6.0);
@@ -294,7 +294,7 @@ impl AutoEqApp {
                     ui.label(RichText::new(format!("⚠ {warning}")).size(11.0).color(WARN));
                 }
                 ui.add_space(8.0);
-                let current = self.geq_current.clone().unwrap_or_else(GeqState::default);
+                let current = self.geq_current.clone().unwrap_or_default();
                 geq_strip(ui, &current, &proposal.proposed);
                 ui.add_space(6.0);
                 egui::CollapsingHeader::new(format!("Band changes ({})", proposal.bands_changed))

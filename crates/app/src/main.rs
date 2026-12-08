@@ -1,9 +1,11 @@
-//! WING AutoEQ — native macOS measurement and automatic GEQ / PIA 560 alignment.
+//! WING AutoEQ — native macOS magnitude measurement and automatic GEQ / PIA 560
+//! tonal balance.
 //!
 //! The app is deliberately split into three contexts:
 //! * the UI thread owns state and never performs console or capture I/O;
 //! * the audio worker owns CPAL and the FFT;
 //! * the WING worker owns the console connection.
+//!
 //! All console writes are reached through explicit confirmation dialogs.
 
 mod audio_service;
@@ -31,8 +33,8 @@ use measurement::{
 };
 use optimizer::{optimize, EqProposal, OptimizerConfig};
 use storage::{
-    AppSettings, GeqSnapshot, MeasurementSource, PairSide, SavedCurve, SavedMeasurement,
-    SavedResult, SpeakerProfile, Storage,
+    AppSettings, GeqSnapshot, MeasurementSource, PairSide, PendingApply, SavedCurve,
+    SavedMeasurement, SavedResult, SpeakerProfile, Storage,
 };
 use target_curves::{TargetCurve, TargetPoint};
 use wing_controller::{
@@ -204,6 +206,13 @@ struct AutoEqApp {
     target_editor_open: bool,
     storage: Option<Storage>,
     settings: AppSettings,
+    /// False when the settings file could not be read safely (for example a
+    /// newer schema). The app may use defaults in memory but must never write
+    /// them over the operator's file.
+    settings_writable: bool,
+    /// Cleanup warning from the worker, shown after `Disconnected` rather than
+    /// being overwritten by its success toast.
+    pending_disconnect_warning: Option<String>,
     toast: Option<(String, bool)>,
 
     audio: AudioService,
@@ -243,6 +252,9 @@ struct AutoEqApp {
     osc_started: bool,
     rta_frame: Option<RtaFrame>,
     rta_last_seen: Option<Instant>,
+    /// Actual time since the previous accepted WING frame, used instead of the
+    /// old fixed 50 ms assumption when averaging.
+    rta_frame_dt_s: f64,
     rta_error: Option<String>,
     /// Input channel the live meter subscription is actually using. The
     /// setting may run ahead of this until the user applies the new input.
@@ -285,12 +297,21 @@ struct AutoEqApp {
     pending_result: Option<SavedResult>,
     last_receipt: Option<GeqWriteReceipt>,
     awaiting_apply: bool,
+    apply_started: Option<Instant>,
+    apply_timeout_reported: bool,
+    /// A pre-write journal left by a previous process. It is converted to a
+    /// History snapshot at startup; it is never applied automatically.
+    pending_apply_recovery: Option<PendingApply>,
     snapshots: Vec<GeqSnapshot>,
     measurements: Vec<SavedMeasurement>,
     results: Vec<SavedResult>,
 
     confirm: Option<Confirm>,
     auto_run: Option<auto_tune::AutoRun>,
+    /// Restore commands sent by the automatic run whose acknowledgements have
+    /// not arrived. The UI must not say “restored” until this clears.
+    auto_restore: Option<auto_tune::AutoRestore>,
+    auto_restore_deadline: Option<Instant>,
     next_auto_id: u64,
     balance_result: Option<BalanceResult>,
     balance_running: bool,
@@ -430,10 +451,27 @@ impl AutoEqApp {
                 None
             }
         };
-        let settings = match &storage {
-            Some(s) => s.load_settings().unwrap_or_default(),
-            None => AppSettings::default(),
+        let (mut settings, settings_writable) = match &storage {
+            Some(s) => match s.load_settings() {
+                Ok(settings) => (settings, true),
+                Err(e) => {
+                    toast = Some((
+                        format!(
+                            "Could not load settings: {e}. The settings file was left untouched; \
+                             this session is using safe defaults."
+                        ),
+                        true,
+                    ));
+                    (AppSettings::default(), false)
+                }
+            },
+            None => (AppSettings::default(), false),
         };
+        // The confirmation is bound to this launch, not to a saved file. A
+        // microphone, phantom state or input can change between sessions, so
+        // never inherit a previous session's yes.
+        settings.mic_preflight_confirmed = false;
+        settings.usb_preflight_confirmed = false;
         let initial_mic_channel = settings.mic_channel;
         let mut app = Self {
             tab: Tab::Start,
@@ -441,6 +479,8 @@ impl AutoEqApp {
             target_editor_open: false,
             storage,
             settings,
+            settings_writable,
+            pending_disconnect_warning: None,
             toast,
             audio: AudioService::spawn(),
             wing: WingService::spawn(),
@@ -475,6 +515,7 @@ impl AutoEqApp {
             osc_started: false,
             rta_frame: None,
             rta_last_seen: None,
+            rta_frame_dt_s: 0.05,
             rta_error: None,
             rta_channel_applied: initial_mic_channel,
             last_rta_poll: Instant::now(),
@@ -508,11 +549,16 @@ impl AutoEqApp {
             pending_result: None,
             last_receipt: None,
             awaiting_apply: false,
+            apply_started: None,
+            apply_timeout_reported: false,
+            pending_apply_recovery: None,
             snapshots: Vec::new(),
             measurements: Vec::new(),
             results: Vec::new(),
             confirm: None,
             auto_run: None,
+            auto_restore: None,
+            auto_restore_deadline: None,
             next_auto_id: 1,
             balance_result: None,
             balance_running: false,
@@ -526,6 +572,7 @@ impl AutoEqApp {
         app.cal_path = app.settings.calibration_file.clone().unwrap_or_default();
         app.reload_devices();
         app.reload_library();
+        app.recover_pending_apply();
         app.sync_target_from_settings();
         app.load_calibration_from_settings();
         if let Some((msg, err)) = app.toast.take() {
@@ -555,6 +602,7 @@ impl AutoEqApp {
                         .or_else(|| devices.iter().find(|d| d.is_default))
                         .or_else(|| devices.first())
                         .map(|d| d.id.clone());
+                    self.settings.usb_preflight_confirmed = false;
                 }
                 self.devices = devices;
             }
@@ -642,6 +690,9 @@ impl AutoEqApp {
     }
 
     fn persist_settings(&mut self) {
+        if !self.settings_writable {
+            return;
+        }
         if let Some(storage) = &self.storage {
             if let Err(e) = storage.save_settings(&self.settings) {
                 self.error(format!("Could not save settings: {e}"));
@@ -693,6 +744,8 @@ impl AutoEqApp {
             return;
         }
         self.settings.measurement_source = MeasurementSource::WingNetwork;
+        self.settings.mic_preflight_confirmed = false;
+        self.settings.usb_preflight_confirmed = false;
         self.persist_settings();
         if self.restart_rta_stream() {
             self.ok("Wireless WING RTA selected.");
@@ -740,7 +793,14 @@ impl AutoEqApp {
                 && self.rta_live()
                 && self.rta_channel_applied == self.settings.mic_channel
         } else {
+            let selected = self
+                .settings
+                .audio_device
+                .as_ref()
+                .and_then(|id| self.devices.iter().find(|device| &device.id == id));
             self.audio_status.running
+                && self.audio_status.channel == self.settings.input_channel
+                && selected.is_some_and(|device| device.name == self.audio_status.device_name)
         }
     }
 
@@ -828,8 +888,11 @@ impl AutoEqApp {
                             gain_steps,
                         }
                     } else if frame.input_db >= -60.0 {
-                        match MeasurementSession::new(self.measurement_config(), None, now_epoch())
-                        {
+                        match MeasurementSession::new(
+                            self.measurement_config(),
+                            self.calibration.as_ref().map(|c| c.name.clone()),
+                            now_epoch(),
+                        ) {
                             Ok(session) => {
                                 self.ok("WING RTA signal acquired; measurement started.");
                                 MeasureState::Capturing {
@@ -855,7 +918,11 @@ impl AutoEqApp {
                         MeasureState::Idle
                     }
                 } else {
-                    match MeasurementSession::new(self.measurement_config(), None, now_epoch()) {
+                    match MeasurementSession::new(
+                        self.measurement_config(),
+                        self.calibration.as_ref().map(|c| c.name.clone()),
+                        now_epoch(),
+                    ) {
                         Ok(session) => {
                             self.ok("WING RTA signal acquired; measurement started.");
                             MeasureState::Capturing {
@@ -874,8 +941,8 @@ impl AutoEqApp {
             MeasureState::Capturing {
                 mut session,
                 started,
-            } => match rta_spectrum_frame(&frame, frame.seq) {
-                Some(spectrum) => match session.push(&spectrum, 0.05) {
+            } => match rta_spectrum_frame(&frame, frame.seq, self.calibration.as_ref()) {
+                Some(spectrum) => match session.push(&spectrum, self.rta_frame_dt_s) {
                     Ok(()) => {
                         if session.progress().ready {
                             finished = Some(*session);
@@ -1250,6 +1317,12 @@ impl AutoEqApp {
             }
             WingEvent::Connected(identity) => {
                 self.scanning = false;
+                self.pending_disconnect_warning = None;
+                // A confirmation belongs to the console that was connected
+                // when it was made. Never carry it to a different WING.
+                self.settings.mic_preflight_confirmed = false;
+                self.settings.usb_preflight_confirmed = false;
+                self.persist_settings();
                 self.ok(format!(
                     "Connected to {} ({}, firmware {}).",
                     identity.name, identity.host, identity.firmware
@@ -1303,10 +1376,14 @@ impl AutoEqApp {
                     self.wing.send(WingCommand::EnableWrites(false));
                 }
             }
+            WingEvent::DisconnectWarning(warning) => {
+                self.pending_disconnect_warning = Some(warning);
+            }
             WingEvent::Disconnected => {
                 let measuring = self.measure_state.active();
                 let balancing = self.balance_running;
                 let was_auto = self.auto_active();
+                let cleanup_warning = self.pending_disconnect_warning.take();
                 self.identity = None;
                 self.oscillators = [None, None];
                 self.inventory.clear();
@@ -1318,6 +1395,8 @@ impl AutoEqApp {
                 self.clear_pair_match();
                 self.balance_result = None;
                 self.balance_running = false;
+                self.auto_restore = None;
+                self.auto_restore_deadline = None;
                 self.measure_state = MeasureState::Idle;
                 self.osc_started = false;
                 self.measurement_gain_pending = false;
@@ -1326,14 +1405,25 @@ impl AutoEqApp {
                 self.rta_error = None;
                 self.awaiting_apply = false;
                 if was_auto {
-                    self.auto_fail(
-                        "The WING disconnected during the automatic tune. The run stopped.".into(),
-                    );
+                    let mut message =
+                        "The WING disconnected during the automatic tune. The run stopped."
+                            .to_string();
+                    if let Some(warning) = cleanup_warning {
+                        message.push_str(&format!(" Console cleanup needs attention: {warning}"));
+                    }
+                    self.auto_fail(message);
                 } else if measuring || balancing {
-                    self.error(
-                        "WING connection lost. The active measurement was discarded and the \
-                         oscillator stop was requested.",
-                    );
+                    let mut message = "WING connection lost. The active measurement was discarded \
+                                       and the oscillator stop was requested."
+                        .to_string();
+                    if let Some(warning) = cleanup_warning {
+                        message.push_str(&format!(" Console cleanup needs attention: {warning}"));
+                    }
+                    self.error(message);
+                } else if let Some(warning) = cleanup_warning {
+                    self.error(format!(
+                        "Disconnected, but the console cleanup was incomplete: {warning}"
+                    ));
                 } else {
                     self.ok("Disconnected from the WING.");
                 }
@@ -1472,7 +1562,13 @@ impl AutoEqApp {
                 if frame.channel != self.rta_channel_applied {
                     return;
                 }
-                self.rta_last_seen = Some(Instant::now());
+                let now = Instant::now();
+                self.rta_frame_dt_s = self
+                    .rta_last_seen
+                    .map(|previous| now.duration_since(previous).as_secs_f64())
+                    .unwrap_or(0.05)
+                    .clamp(0.001, 1.0);
+                self.rta_last_seen = Some(now);
                 self.rta_error = None;
                 self.rta_frame = Some(frame.clone());
                 self.on_rta_frame(frame);
@@ -1487,18 +1583,19 @@ impl AutoEqApp {
             }
             WingEvent::RtaConfig(result) => {
                 if let Ok(config) = result {
-                    if self.measure_state.active() && self.rta_config_before.is_some() {
-                        let expected_source = self.settings.mic_channel as i32;
-                        if config.source != expected_source
-                            || !config.tap.eq_ignore_ascii_case("IN")
-                            || !config.detector.eq_ignore_ascii_case("AVG")
-                        {
-                            self.abort_measurement(
-                                "The WING RTA source changed during the measurement. The \
-                                 measurement was discarded rather than trusting a different source."
-                                    .into(),
-                            );
-                        }
+                    if (self.measure_state.active() || self.auto_active())
+                        && self.rta_config_before.is_some()
+                        && !rta_measurement_config_matches(
+                            &config,
+                            self.settings.mic_channel as i32,
+                        )
+                    {
+                        self.abort_measurement(
+                            "The WING RTA configuration changed during the measurement \
+                             (source, IN tap, AVG detector, auto-gain or decay). The measurement \
+                             was discarded rather than trusting a different measurement path."
+                                .into(),
+                        );
                     }
                 }
             }
@@ -1524,6 +1621,17 @@ impl AutoEqApp {
                     }
                 }
             },
+            WingEvent::AutoStateRestored { token, errors } => {
+                let Some(restore) = self.auto_restore.as_mut() else {
+                    return;
+                };
+                if restore.token != token {
+                    // A late acknowledgement from an earlier automatic run.
+                    return;
+                }
+                restore.failures = errors;
+                self.finish_auto_restore();
+            }
             WingEvent::AutoPrepared { run_id, result } => self.auto_prepared(run_id, result),
             WingEvent::BalancePrepared { previous_rta } => {
                 self.center_rta_before = previous_rta;
@@ -1767,8 +1875,17 @@ impl AutoEqApp {
             }
             WingEvent::GeqApplied { kind, receipt } => {
                 self.awaiting_apply = false;
+                self.apply_started = None;
+                self.apply_timeout_reported = false;
                 self.wing.send(WingCommand::EnableWrites(false));
                 let success = receipt.is_ok();
+                let journal_error = if success {
+                    self.storage
+                        .as_ref()
+                        .and_then(|storage| storage.clear_pending_apply().err())
+                } else {
+                    None
+                };
                 match *receipt {
                     Ok(receipt) => {
                         self.geq_current = Some(receipt.after.clone());
@@ -1788,10 +1905,25 @@ impl AutoEqApp {
                             self.pending_result = None;
                         }
                         self.reload_library();
-                        self.ok(kind.success_message());
+                        if let Some(e) = journal_error {
+                            // The correction is live, but the unresolved journal
+                            // will block the next write. Keep this error visible;
+                            // do not overwrite it with a success toast.
+                            self.error(format!(
+                                "The GEQ write succeeded, but the transaction journal could not \
+                                 be cleared: {e}. Do not start another write; restart to create a \
+                                 reviewed recovery snapshot."
+                            ));
+                        } else {
+                            self.ok(kind.success_message());
+                        }
                     }
                     Err(e) => {
                         self.error(format!("GEQ write failed: {e}"));
+                        // Keep the journal visible in-session. The Start card
+                        // can turn it into a reviewed recovery snapshot without
+                        // a restart; the block on new writes remains until then.
+                        self.refresh_pending_recovery();
                         if let (Some(slot), Some(destination)) = (self.geq_slot, self.destination) {
                             self.wing.send(WingCommand::ReadGeq { slot, destination });
                         }
@@ -2377,6 +2509,16 @@ impl AutoEqApp {
     }
 
     fn begin_measurement(&mut self) {
+        if !self.measurement_identity_confirmed() {
+            self.error(if self.wants_rta() {
+                "Confirm phantom power and the reference-mic input in Connect → Mic before \
+                 measuring."
+            } else {
+                "Confirm the selected USB interface and channel carry the reference microphone \
+                 in Connect → Mic before measuring."
+            });
+            return;
+        }
         self.measurement_gain_before = None;
         self.measurement_gain_pending = false;
         if self.center_match.awaiting_confirmation {
@@ -2467,6 +2609,82 @@ impl AutoEqApp {
         if let Some(reason) = reason {
             self.abort_measurement(reason.into());
         }
+    }
+
+    /// A manual apply has no progress channel back from the worker. If the
+    /// verified-write event does not arrive, report the uncertainty and keep
+    /// the transaction open. Do not claim the console was restored and do not
+    /// start another write while bands may still be in flight.
+    fn enforce_apply_timeout(&mut self) {
+        if !self.awaiting_apply || self.apply_timeout_reported || self.auto_active() {
+            return;
+        }
+        let Some(started) = self.apply_started else {
+            return;
+        };
+        if started.elapsed() < Duration::from_secs(90) {
+            return;
+        }
+        self.apply_timeout_reported = true;
+        self.error(
+            "The console has not confirmed the GEQ write within 90 seconds. The outcome is \
+             unknown; the transaction journal has a recovery snapshot. Do not close the app while \
+             the console may still be writing.",
+        );
+    }
+
+    fn enforce_auto_restore_timeout(&mut self) {
+        let Some(deadline) = self.auto_restore_deadline else {
+            return;
+        };
+        if Instant::now() < deadline || self.auto_restore.is_none() {
+            return;
+        }
+        self.auto_restore = None;
+        self.auto_restore_deadline = None;
+        if let Some(run) = self.auto_run.as_mut() {
+            run.summary.push_str(
+                " Console restore acknowledgement timed out; check the WING RTA, preamp and \
+                 oscillator.",
+            );
+        }
+        self.error(
+            "The console restore commands were not acknowledged within 10 seconds. Do not \
+             assume the RTA or preamp is restored; check the WING before the next run.",
+        );
+    }
+
+    /// Called only after the correlated restore transaction has answered.
+    /// A successful auto run may have applied its correction, but the console
+    /// is not described as restored until this point.
+    fn finish_auto_restore(&mut self) {
+        let Some(restore) = self.auto_restore.take() else {
+            return;
+        };
+        self.auto_restore_deadline = None;
+        let phase = self.auto_run.as_ref().map(|run| run.phase);
+        if restore.failures.is_empty() {
+            if let Some(run) = self.auto_run.as_mut() {
+                if !run.summary.contains("Console settings restored") {
+                    run.summary.push_str(" Console settings restored.");
+                }
+            }
+            if matches!(
+                phase,
+                Some(auto_tune::AutoPhase::Done | auto_tune::AutoPhase::Cancelled)
+            ) {
+                self.ok("Console settings restored.");
+            }
+            return;
+        }
+        let detail = restore.failures.join("; ");
+        if let Some(run) = self.auto_run.as_mut() {
+            run.summary = format!("{} Console restore warning: {detail}", run.summary);
+        }
+        self.error(format!(
+            "Console restoration needs attention: {detail}. Check the WING RTA, preamp and \
+             oscillator before the next run."
+        ));
     }
 
     fn stop_measurement(&mut self) {
@@ -2739,9 +2957,26 @@ impl AutoEqApp {
             self.error("There is no correction to apply.");
             return;
         };
+        if !proposal.constraints_satisfied() {
+            self.error(
+                "The proposal violates a hard safety limit or the per-pass movement limit; no \
+                 write was made. Re-measure before applying.",
+            );
+            return;
+        }
         if !self.persist_snapshot(
             slot,
             &expected,
+            dest,
+            self.insert_point,
+            "Before AutoEQ apply",
+        ) {
+            return;
+        }
+        if !self.record_pending_write(
+            slot,
+            &expected,
+            &proposal.proposed,
             dest,
             self.insert_point,
             "Before AutoEQ apply",
@@ -2757,6 +2992,8 @@ impl AutoEqApp {
             point: self.insert_point,
         });
         self.awaiting_apply = true;
+        self.apply_started = Some(Instant::now());
+        self.apply_timeout_reported = false;
         self.ok("Applying the correction and verifying every changed band…");
     }
 
@@ -2816,6 +3053,16 @@ impl AutoEqApp {
         ) {
             return;
         }
+        if !self.record_pending_write(
+            slot,
+            &current,
+            &state,
+            destination,
+            point,
+            "Before restoring a GEQ snapshot",
+        ) {
+            return;
+        }
         self.ensure_writes();
         self.wing.send(WingCommand::RestoreGeq {
             slot,
@@ -2825,11 +3072,22 @@ impl AutoEqApp {
             point,
         });
         self.awaiting_apply = true;
+        self.apply_started = Some(Instant::now());
+        self.apply_timeout_reported = false;
         self.ok("Restoring the saved GEQ and verifying it…");
+    }
+
+    fn measurement_identity_confirmed(&self) -> bool {
+        if self.wants_rta() {
+            self.settings.mic_preflight_confirmed
+        } else {
+            self.settings.usb_preflight_confirmed
+        }
     }
 
     fn can_measure(&self) -> bool {
         self.identity.is_some()
+            && self.measurement_identity_confirmed()
             && self.input_ready()
             && self.geq_current.is_some()
             && self.geq_slot.is_some()
@@ -2845,6 +3103,148 @@ impl AutoEqApp {
             || self.center_match.pending_trim.is_some()
             || self.center_match.awaiting_confirmation
             || self.awaiting_apply
+    }
+
+    /// Close the console session without abandoning a changed RTA or preamp.
+    /// The worker mutes both oscillators first; the snapshots here let it put
+    /// back the measurement-specific state it did not capture itself.
+    pub(crate) fn disconnect_console(&mut self) {
+        if self.run_active() {
+            self.error("Stop the current measurement, apply or center match before disconnecting.");
+            return;
+        }
+        let rta = self
+            .rta_config_before
+            .clone()
+            .or_else(|| self.center_rta_before.clone());
+        let gain = self
+            .center_gain_before
+            .or(self.measurement_gain_before)
+            .map(|gain_db| (self.settings.mic_channel, gain_db));
+        self.wing.send(WingCommand::Disconnect {
+            rta,
+            input_gain: gain,
+        });
+    }
+
+    /// Record the before/after state before any console write. A crash after
+    /// this point leaves a durable recovery snapshot source; the write itself
+    /// still requires the normal snapshot and confirmation path.
+    fn record_pending_write(
+        &mut self,
+        slot: u8,
+        before: &GeqState,
+        proposed: &GeqState,
+        destination: Destination,
+        point: InsertPoint,
+        note: &str,
+    ) -> bool {
+        let mut pending = PendingApply::new(
+            slot,
+            before.clone(),
+            proposed.clone(),
+            Some(destination),
+            point,
+            note,
+        );
+        pending.console = self.identity.clone();
+        let Some(storage) = &self.storage else {
+            self.error(
+                "Persistence is unavailable, so the transaction journal cannot be written; no \
+                 console write was made.",
+            );
+            return false;
+        };
+        match storage.load_pending_apply() {
+            Ok(Some(existing)) => {
+                self.error(format!(
+                    "An unresolved transaction journal ({}) is still present. Recover that write \
+                     before starting another; no console write was made.",
+                    existing.id
+                ));
+                return false;
+            }
+            Ok(None) => {}
+            Err(e) => {
+                self.error(format!(
+                    "Could not check the transaction journal; no console write was made: {e}"
+                ));
+                return false;
+            }
+        }
+        match storage.save_pending_apply(&pending) {
+            Ok(_) => true,
+            Err(e) => {
+                self.error(format!(
+                    "Could not write the transaction journal; no console write was made: {e}"
+                ));
+                false
+            }
+        }
+    }
+
+    /// Surface an unresolved journal in the in-session Start card without
+    /// changing or clearing it.
+    fn refresh_pending_recovery(&mut self) {
+        let Some(storage) = &self.storage else {
+            return;
+        };
+        match storage.load_pending_apply() {
+            Ok(Some(pending)) => self.pending_apply_recovery = Some(pending),
+            Ok(None) => self.pending_apply_recovery = None,
+            Err(e) => self.error(format!("Could not read the transaction journal: {e}")),
+        }
+    }
+
+    /// Convert an unfinished pre-write journal into a normal GEQ snapshot. The
+    /// user restores it through the same reviewed, verified path as any other
+    /// snapshot; recovery never writes to the console automatically.
+    fn recover_pending_apply(&mut self) {
+        let Some(storage) = &self.storage else {
+            return;
+        };
+        let pending = match storage.load_pending_apply() {
+            Ok(Some(pending)) => pending,
+            Ok(None) => return,
+            Err(e) => {
+                self.error(format!("Could not read the transaction journal: {e}"));
+                return;
+            }
+        };
+        let snapshot = pending.recovery_snapshot();
+        let already_saved = self
+            .snapshots
+            .iter()
+            .any(|existing| existing.note == snapshot.note);
+        if !already_saved {
+            if let Err(e) = storage.save_snapshot(&snapshot) {
+                self.error(format!(
+                    "An unfinished GEQ write was found, but its recovery snapshot could not be \
+                     saved: {e}"
+                ));
+                return;
+            }
+            self.snapshots.insert(0, snapshot);
+        }
+        match storage.clear_pending_apply() {
+            Ok(()) => {
+                self.pending_apply_recovery = None;
+                self.ok(
+                    "The unfinished GEQ write was converted to a before-state recovery snapshot \
+                     in History. No console write was made.",
+                );
+            }
+            Err(e) => {
+                // Never overwrite this with a generic recovery message: the
+                // snapshot exists, but the unresolved journal still blocks
+                // every new write until it is cleared.
+                self.pending_apply_recovery = Some(pending);
+                self.error(format!(
+                    "The recovery snapshot was saved, but the unresolved journal could not be \
+                     cleared: {e}. Do not start another write; retry Save recovery snapshot."
+                ));
+            }
+        }
     }
 
     /// The GEQ must be the effect currently inserted at the selected target
@@ -3169,6 +3569,8 @@ impl eframe::App for AutoEqApp {
         self.drain_audio();
         self.drain_wing();
         self.enforce_measurement_timeouts();
+        self.enforce_apply_timeout();
+        self.enforce_auto_restore_timeout();
         self.tick_auto_tune();
         if self.identity.is_some() && self.last_connection_check.elapsed() >= Duration::from_secs(5)
         {
@@ -3181,7 +3583,7 @@ impl eframe::App for AutoEqApp {
         }
         if self.identity.is_some()
             && self.wants_rta()
-            && self.measure_state.active()
+            && (self.measure_state.active() || self.auto_active())
             && self.rta_config_before.is_some()
             && self.last_rta_config_check.elapsed() >= Duration::from_secs(3)
         {
@@ -3271,8 +3673,10 @@ impl eframe::App for AutoEqApp {
 
 impl Drop for AutoEqApp {
     fn drop(&mut self) {
-        if let Some(storage) = &self.storage {
-            let _ = storage.save_settings(&self.settings);
+        if self.settings_writable {
+            if let Some(storage) = &self.storage {
+                let _ = storage.save_settings(&self.settings);
+            }
         }
         let index = self.settings.oscillator_index;
         self.wing.cancel_blocking();
@@ -3335,17 +3739,48 @@ fn now_epoch() -> u64 {
 
 /// Turn a WING RTA snapshot (120 one-twelfth-octave bands) into the frame the
 /// existing measurement session already knows how to average and quality-check.
-fn rta_spectrum_frame(frame: &RtaFrame, seq: u64) -> Option<SpectrumFrame> {
+/// The measurement contract the controller writes and verifies before a
+/// network capture. Drift in any of these fields changes what the RTA is
+/// actually measuring, even if the source channel is still correct.
+fn rta_measurement_config_matches(config: &RtaConfig, source: i32) -> bool {
+    config.source == source
+        && config.tap.eq_ignore_ascii_case("IN")
+        && config.detector.eq_ignore_ascii_case("AVG")
+        && config.auto_gain == 0
+        && config.decay.eq_ignore_ascii_case("SLOW")
+}
+
+/// Provisional WING input-meter clipping ceiling. The WING protocol profile
+/// gate (G1) must confirm that the selected input meter is dBFS and that this
+/// threshold matches console behaviour; until then a measurement that trips it
+/// is refused rather than accepted. A false positive stops a measurement; a
+/// false negative would hide a clipped capture.
+const WING_RTA_CLIP_CEILING_DB: f64 = -0.1;
+
+fn rta_spectrum_frame(
+    frame: &RtaFrame,
+    seq: u64,
+    calibration: Option<&MicCalibration>,
+) -> Option<SpectrumFrame> {
     if frame.bands_db.len() != 120 {
         return None;
     }
+    // The WING exposes 120 one-twelfth-octave bands. Apply the microphone
+    // correction here, on that native grid, before interpolation. Doing it
+    // after interpolation would invent resolution and smear the correction.
     let points = frame
         .bands_db
         .iter()
         .enumerate()
-        .map(|(i, db)| ResponsePoint {
-            frequency_hz: 20.0 * 2f64.powf(i as f64 / 12.0),
-            gain_db: *db,
+        .map(|(i, db)| {
+            let frequency_hz = 20.0 * 2f64.powf(i as f64 / 12.0);
+            let correction = calibration
+                .map(|cal| cal.response_at(frequency_hz))
+                .unwrap_or(0.0);
+            ResponsePoint {
+                frequency_hz,
+                gain_db: *db - correction,
+            }
         })
         .collect::<Vec<_>>();
     let response = FrequencyResponse::new(points).ok()?;
@@ -3366,7 +3801,7 @@ fn rta_spectrum_frame(frame: &RtaFrame, seq: u64) -> Option<SpectrumFrame> {
         broadband: [frame.input_db; 4],
         peak: 10f64.powf(frame.input_db / 20.0),
         rms: 10f64.powf(frame.input_db / 20.0),
-        clipped: false,
+        clipped: frame.input_db >= WING_RTA_CLIP_CEILING_DB,
         bin_hz: Vec::new(),
         bin_power_db: Vec::new(),
         seq,
@@ -3625,7 +4060,7 @@ mod tests {
             seq: 7,
             channel: 1,
         };
-        let spectrum = rta_spectrum_frame(&frame, 11).expect("valid RTA frame converts");
+        let spectrum = rta_spectrum_frame(&frame, 11, None).expect("valid RTA frame converts");
         assert_eq!(spectrum.seq, 11);
         assert_eq!(spectrum.bands_db.len(), THIRD_OCTAVE_CENTERS.len());
         assert_eq!(spectrum.hires_db.len(), hires_frequencies().len());
@@ -3636,6 +4071,58 @@ mod tests {
     }
 
     #[test]
+    fn rta_drift_check_includes_auto_gain_and_decay() {
+        let mut config = RtaConfig {
+            source: 1,
+            tap: "IN".into(),
+            detector: "AVG".into(),
+            auto_gain: 0,
+            decay: "SLOW".into(),
+        };
+        assert!(rta_measurement_config_matches(&config, 1));
+        assert!(!rta_measurement_config_matches(&config, 2));
+        config.auto_gain = 1;
+        assert!(!rta_measurement_config_matches(&config, 1));
+        config.auto_gain = 0;
+        config.decay = "FAST".into();
+        assert!(!rta_measurement_config_matches(&config, 1));
+        config.decay = "SLOW".into();
+        config.detector = "PEAK".into();
+        assert!(!rta_measurement_config_matches(&config, 1));
+    }
+
+    #[test]
+    fn wing_rta_frame_applies_mic_calibration_on_the_native_grid() {
+        let frame = RtaFrame {
+            bands_db: vec![-60.0; 120],
+            input_db: -24.0,
+            seq: 7,
+            channel: 1,
+        };
+        let calibration = MicCalibration::from_text("UMIK", "20,2\n20000,2\n").unwrap();
+        let spectrum = rta_spectrum_frame(&frame, 8, Some(&calibration)).unwrap();
+        // A +2 dB microphone reading is subtracted from the 20 Hz band.
+        assert!(
+            (spectrum.bands_db[0] + 62.0).abs() < 1e-6,
+            "20 Hz band was {}",
+            spectrum.bands_db[0]
+        );
+    }
+
+    #[test]
+    fn wing_rta_frame_marks_a_full_scale_input_as_clipped() {
+        let mut frame = RtaFrame {
+            bands_db: vec![-60.0; 120],
+            input_db: 0.0,
+            seq: 7,
+            channel: 1,
+        };
+        assert!(rta_spectrum_frame(&frame, 1, None).unwrap().clipped);
+        frame.input_db = -6.0;
+        assert!(!rta_spectrum_frame(&frame, 1, None).unwrap().clipped);
+    }
+
+    #[test]
     fn wing_rta_frame_rejects_wrong_band_count() {
         let frame = RtaFrame {
             bands_db: vec![-60.0; 119],
@@ -3643,6 +4130,6 @@ mod tests {
             seq: 1,
             channel: 1,
         };
-        assert!(rta_spectrum_frame(&frame, 1).is_none());
+        assert!(rta_spectrum_frame(&frame, 1, None).is_none());
     }
 }

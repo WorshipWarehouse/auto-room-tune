@@ -101,6 +101,20 @@ fn partial_settings_file_keeps_safe_defaults() {
 }
 
 #[test]
+fn future_schema_is_refused_instead_of_misread() {
+    let (_dir, s) = storage();
+    fs::write(
+        s.root().join("settings.json"),
+        br#"{"schema_version":999,"wing_host":"10.0.0.9"}"#,
+    )
+    .unwrap();
+    match s.load_settings().unwrap_err() {
+        StorageError::UnsupportedSchema { found, .. } => assert_eq!(found, 999),
+        other => panic!("unexpected {other:?}"),
+    }
+}
+
+#[test]
 fn speaker_pair_settings_round_trip() {
     let (_dir, s) = storage();
     let mut settings = s.load_settings().unwrap();
@@ -257,13 +271,87 @@ fn results_round_trip() {
 }
 
 #[test]
-fn corrupt_file_is_reported_with_its_path() {
+fn pending_apply_round_trips_and_clears() {
     let (_dir, s) = storage();
+    assert!(s.load_pending_apply().unwrap().is_none());
+
+    let mut before = GeqState::flat(GeqType::Standard);
+    before.gains_db[17] = -2.0;
+    let mut proposed = before.clone();
+    proposed.gains_db[17] = -4.0;
+    let mut pending = PendingApply::new(
+        4,
+        before.clone(),
+        proposed.clone(),
+        Some(Destination::new(wing_controller::StripKind::Bus, 2)),
+        InsertPoint::Post,
+        "Before AutoEQ apply",
+    );
+    pending.console = Some(ConsoleIdentity {
+        host: "192.0.2.10".into(),
+        name: "FOH".into(),
+        firmware: "3.0.5".into(),
+        serial: "X".into(),
+        model: Some("WING Compact".into()),
+    });
+    s.save_pending_apply(&pending).unwrap();
+
+    let loaded = s.load_pending_apply().unwrap().unwrap();
+    assert_eq!(loaded.before, before);
+    assert_eq!(loaded.proposed, proposed);
+    assert_eq!(loaded.slot, 4);
+    assert_eq!(loaded.console.unwrap().name, "FOH");
+
+    s.clear_pending_apply().unwrap();
+    assert!(s.load_pending_apply().unwrap().is_none());
+    // Clearing an already-clear journal is idempotent.
+    s.clear_pending_apply().unwrap();
+}
+
+#[test]
+fn corrupt_file_is_skipped_without_hiding_good_files() {
+    let (_dir, s) = storage();
+    let good = SavedCurve::new(TargetCurve::flat());
+    s.save_curve(&good).unwrap();
     fs::write(s.root().join("curves").join("broken.json"), b"{not json").unwrap();
-    match s.list_curves().unwrap_err() {
-        StorageError::Json { path, .. } => assert!(path.ends_with("broken.json")),
-        other => panic!("unexpected {other:?}"),
-    }
+
+    let listed = s.list_curves().unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].id, good.id);
+}
+
+#[test]
+fn future_schema_record_does_not_hide_good_history() {
+    let (_dir, s) = storage();
+    let good = SavedCurve::new(TargetCurve::flat());
+    s.save_curve(&good).unwrap();
+    let mut future = SavedCurve::new(TargetCurve::flat());
+    future.id = "curve-from-the-future".into();
+    future.schema_version = SCHEMA_VERSION + 1;
+    s.save_curve(&future).unwrap();
+
+    let listed = s.list_curves().unwrap();
+    assert_eq!(listed.len(), 1, "a newer record must be skipped, not fatal");
+    assert_eq!(listed[0].id, good.id);
+}
+
+#[test]
+fn pending_journal_becomes_a_reviewed_recovery_snapshot() {
+    let before = GeqState::default();
+    let proposed = GeqState::flat(GeqType::Standard);
+    let pending = PendingApply::new(
+        2,
+        before.clone(),
+        proposed.clone(),
+        None,
+        InsertPoint::Post,
+        "test transaction",
+    );
+    let snapshot = pending.recovery_snapshot();
+    assert_eq!(snapshot.slot, 2);
+    assert_eq!(snapshot.state.gains_db, before.gains_db);
+    assert!(snapshot.note.contains("test transaction"));
+    assert!(snapshot.note.starts_with("Recovery:"));
 }
 
 #[test]

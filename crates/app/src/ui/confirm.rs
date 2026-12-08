@@ -63,7 +63,7 @@ impl AutoEqApp {
                 }
                 Confirm::AutoTune => {
                     ui.label(
-                        RichText::new("Run the room tune automatically?")
+                        RichText::new("Run the tonal tune automatically?")
                             .strong()
                             .size(15.0),
                     );
@@ -107,9 +107,11 @@ impl AutoEqApp {
                     ui.add_space(6.0);
                     ui.label(
                         RichText::new(
-                            "You can leave the room. When the run is complete, macOS will show a \
-                             notification. Stop the run at any time from Start or Measure; the \
-                             test noise stops immediately.",
+                            "Stay with the console while the run is active; there is no \
+                             console-side dead-man switch yet. macOS will notify you when the run \
+                             finishes. Stop at any time from Start or Measure: the test noise stops \
+                             immediately, and a GEQ write in progress is verified before the RTA and \
+                             preamp are restored.",
                         )
                         .size(11.0)
                         .color(MUTED),

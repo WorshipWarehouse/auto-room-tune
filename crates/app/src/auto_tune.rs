@@ -1,4 +1,4 @@
-//! Hands-off automatic room tuning.
+//! Automated tonal-balance tuning.
 //!
 //! The user arms one confirmed session. The app then:
 //! 1. points the WING RTA at the measurement input,
@@ -10,7 +10,9 @@
 //!    notification.
 //!
 //! Every GEQ write still uses the transactional apply path. Stopping the run
-//! mutes the oscillator and restores the RTA configuration immediately.
+//! mutes the oscillator immediately. If a GEQ write is in flight, the RTA and
+//! preamp restores wait for the verified write; otherwise they are sent and the
+//! run reports restored only after the worker acknowledges them.
 
 use std::process::Command;
 use std::time::{Duration, Instant};
@@ -40,7 +42,7 @@ impl AutoPhase {
             Self::Analyze => "Building the correction",
             Self::Apply => "Writing and verifying the GEQ",
             Self::Verify => "Measuring the result",
-            Self::Done => "Room tune complete",
+            Self::Done => "Tonal tune complete",
             Self::Failed => "Automatic tune stopped",
             Self::Cancelled => "Automatic tune cancelled",
         }
@@ -49,6 +51,13 @@ impl AutoPhase {
     pub(crate) fn running(self) -> bool {
         !matches!(self, Self::Done | Self::Failed | Self::Cancelled)
     }
+}
+
+/// Acknowledgements still owed by the worker after an automatic run ends.
+/// The run is not advertised as restored until these return.
+pub(crate) struct AutoRestore {
+    pub(crate) token: u64,
+    pub(crate) failures: Vec<String>,
 }
 
 pub(crate) struct AutoRun {
@@ -62,7 +71,17 @@ pub(crate) struct AutoRun {
     pub(crate) last_rms: Option<f64>,
     pub(crate) gain_before: Option<f64>,
     pub(crate) oscillator_before: Option<f64>,
+    /// Full oscillator settings from before the run. `oscillator_before` is
+    /// retained as the level fallback for old states/tests.
+    pub(crate) oscillator_previous: Option<OscillatorState>,
     pub(crate) rta_original: Option<RtaConfig>,
+    /// A Stop arrived while the worker was writing/verifying the GEQ. Keep the
+    /// RTA and preamp in place until the write event arrives; muting the
+    /// oscillator immediately is safe, restoring the measurement path is not.
+    pub(crate) stop_after_apply: bool,
+    /// The write exceeded the response window. Report it, but do not pretend
+    /// the console is restored while writes may still be in flight.
+    pub(crate) apply_timeout_reported: bool,
     pub(crate) settle_until: Option<Instant>,
     pub(crate) next_at: Option<Instant>,
     pub(crate) started: Instant,
@@ -82,7 +101,10 @@ impl AutoRun {
             last_rms: None,
             gain_before: None,
             oscillator_before: None,
+            oscillator_previous: None,
             rta_original: None,
+            stop_after_apply: false,
+            apply_timeout_reported: false,
             settle_until: None,
             next_at: None,
             started: Instant::now(),
@@ -90,10 +112,16 @@ impl AutoRun {
         }
     }
 
-    fn prepare_succeeded(&mut self, gain: f64, oscillator_before: f64) {
+    fn prepare_succeeded(
+        &mut self,
+        gain: f64,
+        oscillator_before: f64,
+        oscillator_previous: OscillatorState,
+    ) {
         self.phase = AutoPhase::Gain;
         self.gain_before = Some(gain);
         self.oscillator_before = Some(oscillator_before);
+        self.oscillator_previous = Some(oscillator_previous);
         self.settle_until = Some(Instant::now() + Duration::from_millis(900));
     }
 }
@@ -108,6 +136,7 @@ impl AutoEqApp {
             && !self.awaiting_apply
             && !self.center_match.awaiting_confirmation
             && self.center_match.pending_trim.is_none()
+            && self.auto_restore.is_none()
             && !self
                 .auto_run
                 .as_ref()
@@ -138,6 +167,8 @@ impl AutoEqApp {
         // must not leave the volunteer staring at a stale page while the
         // console is being changed.
         self.tab = Tab::Start;
+        self.auto_restore = None;
+        self.auto_restore_deadline = None;
         self.auto_run = Some(AutoRun::new(run_id, self.settings.auto_passes));
         self.proposal = None;
         self.proposal_expected = None;
@@ -151,7 +182,11 @@ impl AutoEqApp {
         self.ok("Preparing the wireless automatic tune…");
     }
 
-    pub(crate) fn auto_prepared(&mut self, run_id: u64, result: Result<(RtaConfig, f64), String>) {
+    pub(crate) fn auto_prepared(
+        &mut self,
+        run_id: u64,
+        result: Result<(RtaConfig, f64, OscillatorState), String>,
+    ) {
         let accepted = self
             .auto_run
             .as_ref()
@@ -166,10 +201,19 @@ impl AutoEqApp {
                 && !self.balance_running
                 && !self.awaiting_apply
             {
-                if let Ok((previous, _)) = result {
+                if let Ok((previous, _, oscillator_previous)) = result {
                     let index = self.settings.oscillator_index;
+                    self.settings.oscillator_mode = oscillator_previous.mode.clone();
+                    self.settings.oscillator_level_db = oscillator_previous.level_db;
                     self.ensure_writes();
                     self.wing.send(WingCommand::RestoreRta(previous));
+                    self.wing
+                        .send(WingCommand::ConfigureOscillator(OscillatorConfig {
+                            index,
+                            mode: oscillator_previous.mode,
+                            frequency_hz: oscillator_previous.frequency_hz,
+                            level_db: oscillator_previous.level_db,
+                        }));
                     self.wing.send(WingCommand::StopOscillator(index));
                     self.wing.send(WingCommand::EnableWrites(false));
                     self.osc_started = false;
@@ -179,10 +223,10 @@ impl AutoEqApp {
             return;
         }
         match result {
-            Ok((previous, gain)) => {
+            Ok((previous, gain, oscillator_previous)) => {
                 if let Some(run) = self.auto_run.as_mut() {
                     run.rta_original = Some(previous.clone());
-                    run.prepare_succeeded(gain, self.settings.oscillator_level_db);
+                    run.prepare_succeeded(gain, oscillator_previous.level_db, oscillator_previous);
                 }
                 self.rta_config_before = Some(previous);
                 self.input_gain = Some(gain);
@@ -213,7 +257,17 @@ impl AutoEqApp {
         if run.phase != AutoPhase::Apply {
             return;
         }
+        run.apply_timeout_reported = false;
         if success {
+            if run.stop_after_apply {
+                run.stop_after_apply = false;
+                run.phase = AutoPhase::Cancelled;
+                run.summary = "Stopped after the current GEQ write was verified.".into();
+                let summary = run.summary.clone();
+                self.auto_stop_noise_restore();
+                self.ok(summary);
+                return;
+            }
             run.pass = run.pass.saturating_add(1);
             run.phase = AutoPhase::Verify;
             run.next_at = Some(Instant::now() + Duration::from_millis(1200));
@@ -233,6 +287,23 @@ impl AutoEqApp {
         if !run.phase.running() {
             return;
         }
+        // A GEQ write is a transaction with the console. Muting the test noise
+        // is immediate; restoring the RTA/preamp or declaring the run stopped
+        // must wait until the worker reports the verified write. Otherwise a
+        // Stop can claim safety while bands are still being written.
+        if run.phase == AutoPhase::Apply || self.awaiting_apply {
+            run.stop_after_apply = true;
+            run.summary =
+                "Stop requested; waiting for the current verified GEQ write to finish.".into();
+            self.wing
+                .send(WingCommand::StopOscillator(self.settings.oscillator_index));
+            self.osc_started = false;
+            self.ok(
+                "Stop requested. The test noise is muted; the GEQ write is still being verified. \
+                 The console will be restored when it completes.",
+            );
+            return;
+        }
         run.phase = AutoPhase::Cancelled;
         run.summary = "Stopped by the user.".into();
         run.next_at = None;
@@ -245,8 +316,8 @@ impl AutoEqApp {
         self.measure_state = MeasureState::Idle;
         self.osc_started = false;
         self.awaiting_apply = false;
-        let reason = "Automatic tune stopped. The oscillator is muted and the WING RTA settings \
-                      were restored."
+        let reason = "Automatic tune stopped. The oscillator is muted; console settings are \
+                      being restored and verified."
             .to_string();
         self.auto_stop_noise_restore();
         self.ok(reason);
@@ -301,8 +372,27 @@ impl AutoEqApp {
                 self.tick_auto_analyze();
             }
             AutoPhase::Apply => {
-                if next_at.is_some_and(|t| now > t) {
-                    self.auto_fail("The GEQ write timed out.".into());
+                if next_at.is_some_and(|t| now > t)
+                    && !self
+                        .auto_run
+                        .as_ref()
+                        .map(|run| run.apply_timeout_reported)
+                        .unwrap_or(true)
+                {
+                    if let Some(run) = self.auto_run.as_mut() {
+                        run.apply_timeout_reported = true;
+                    }
+                    // Do not restore the measurement path or call auto_fail
+                    // here: the worker may still be writing bands. Keep the
+                    // transaction open and tell the operator the truth.
+                    self.wing
+                        .send(WingCommand::StopOscillator(self.settings.oscillator_index));
+                    self.osc_started = false;
+                    self.error(
+                        "The GEQ write has not been confirmed within 90 seconds. The outcome is \
+                         unknown; the transaction journal has a recovery snapshot. Do not close \
+                         the app while the console may still be writing.",
+                    );
                 }
             }
             AutoPhase::Verify => {
@@ -487,7 +577,7 @@ impl AutoEqApp {
         if self.awaiting_apply {
             if let Some(run) = self.auto_run.as_mut() {
                 run.phase = AutoPhase::Apply;
-                run.next_at = Some(Instant::now() + Duration::from_secs(30));
+                run.next_at = Some(Instant::now() + Duration::from_secs(90));
             }
             self.ok(format!(
                 "Applying pass {} ({} bands)…",
@@ -562,26 +652,72 @@ impl AutoEqApp {
     }
 
     fn auto_stop_noise_restore(&mut self) {
-        let (oscillator_before, rta_original) = self
+        let (oscillator_before, oscillator_previous, rta_original, gain_before) = self
             .auto_run
             .as_mut()
-            .map(|run| (run.oscillator_before.take(), run.rta_original.take()))
-            .unwrap_or((None, None));
+            .map(|run| {
+                (
+                    run.oscillator_before.take(),
+                    run.oscillator_previous.take(),
+                    run.rta_original.take(),
+                    run.gain_before.take(),
+                )
+            })
+            .unwrap_or((None, None, None, None));
         let index = self.settings.oscillator_index;
-        self.wing.send(WingCommand::StopOscillator(index));
-        if let Some(level) = oscillator_before {
+        let oscillator = if let Some(previous) = oscillator_previous.clone() {
+            Some(OscillatorConfig {
+                index,
+                mode: previous.mode.clone(),
+                frequency_hz: previous.frequency_hz,
+                level_db: previous.level_db,
+            })
+        } else if let Some(level) = oscillator_before {
             self.settings.oscillator_level_db = level;
             let mut config = self.oscillator_config();
             config.level_db = level;
+            Some(config)
+        } else {
+            None
+        };
+        let token = self.next_auto_id;
+        self.next_auto_id = self.next_auto_id.wrapping_add(1).max(1);
+        self.auto_restore = Some(AutoRestore {
+            token,
+            failures: Vec::new(),
+        });
+        self.auto_restore_deadline = Some(Instant::now() + Duration::from_secs(10));
+        // Mute immediately, then hand the whole cleanup to one correlated
+        // worker transaction. This prevents an earlier gain/RTA event from
+        // satisfying this run's restore.
+        self.wing.send(WingCommand::StopOscillator(index));
+        // The automatic gain search changes the reference-mic preamp. Put it
+        // back on every exit path (success, Stop, failure) so the next session
+        // does not inherit a level that was chosen only for this measurement.
+        if let Some(gain_db) = gain_before {
+            self.input_gain = Some(gain_db);
             self.ensure_writes();
-            self.wing.send(WingCommand::ConfigureOscillator(config));
-            self.wing.send(WingCommand::StopOscillator(index));
+            self.wing.send(WingCommand::SetInputGain {
+                channel: self.settings.mic_channel,
+                gain_db,
+            });
         }
-        if let Some(config) = rta_original {
-            self.ensure_writes();
-            self.wing.send(WingCommand::RestoreRta(config));
+        if let Some(previous) = oscillator_previous.as_ref() {
+            self.settings.oscillator_mode = previous.mode.clone();
+            self.settings.oscillator_level_db = previous.level_db;
         }
-        self.wing.send(WingCommand::EnableWrites(false));
+        let input_gain = gain_before.map(|gain_db| (self.settings.mic_channel, gain_db));
+        if let Some((_, gain_db)) = input_gain {
+            self.input_gain = Some(gain_db);
+        }
+        self.ensure_writes();
+        self.wing.send(WingCommand::RestoreAutoState {
+            token,
+            index,
+            rta: rta_original,
+            input_gain,
+            oscillator,
+        });
         self.rta_config_before = None;
         self.osc_started = false;
     }
@@ -651,10 +787,21 @@ mod tests {
     #[test]
     fn accepted_preparation_enters_gain_setup() {
         let mut run = AutoRun::new(1, 3);
-        run.prepare_succeeded(-10.0, -20.0);
+        let previous = OscillatorState {
+            index: 1,
+            mode: "PINK".into(),
+            frequency_hz: 1000.0,
+            level_db: -20.0,
+            muted: true,
+            channel_mode: "POST".into(),
+        };
+        run.prepare_succeeded(-10.0, -20.0, previous);
         assert_eq!(run.phase, AutoPhase::Gain);
         assert_eq!(run.gain_before, Some(-10.0));
         assert_eq!(run.oscillator_before, Some(-20.0));
+        let restored = run.oscillator_previous.expect("full state snapshot");
+        assert_eq!(restored.mode, "PINK");
+        assert_eq!(restored.frequency_hz, 1000.0);
     }
 
     #[test]

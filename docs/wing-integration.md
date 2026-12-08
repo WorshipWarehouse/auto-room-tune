@@ -210,7 +210,7 @@ The UI saves a full snapshot **before** enabling writes, and offers undo of the
 last write plus restore from any snapshot. Restore requires a fresh read of the
 current slot, snapshots that pre-restore state, sends it as the expected state,
 and uses the same verified write path. Insert assignments are never touched by
-AutoEQ. The room-correction apply preserves trim; only the explicitly confirmed
+AutoEQ. The tonal-correction apply preserves trim; only the explicitly confirmed
 stereo center-match step writes a side's trim, and that write uses the same
 snapshot, stale-state and read-back path.
 

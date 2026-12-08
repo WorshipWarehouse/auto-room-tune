@@ -5,7 +5,7 @@
 //! constraints (absolute boost/cut, per-pass movement, adjacent slope, nulls)
 //! before quantising to the console's 0.25 dB steps.
 //!
-//! The prediction is explicitly a prediction: it is the measured room response
+//! The prediction is explicitly a prediction: it is the measured magnitude response
 //! plus the change the GEQ model says the console will make. It is not a
 //! promise that the room will measure that way after the write.
 
@@ -22,7 +22,7 @@ pub struct EqProposal {
     pub current: GeqState,
     pub proposed: GeqState,
     pub delta_db: [f64; BAND_COUNT],
-    /// Predicted post-EQ room response, relative dB.
+    /// Predicted post-EQ magnitude response, relative dB.
     pub prediction: Vec<ResponsePoint>,
     pub measured: Vec<ResponsePoint>,
     pub target: Vec<ResponsePoint>,
@@ -52,6 +52,64 @@ impl EqProposal {
         (0..BAND_COUNT)
             .filter(|&i| self.delta_db[i].abs() > 0.125)
             .collect()
+    }
+
+    /// Verify the proposal against every hard limit before it can reach the
+    /// console write path. Adjacency is checked after quantisation as well:
+    /// rounding a legal continuous solution can otherwise create a 0.25 dB
+    /// violation that the solver never saw.
+    pub fn constraints_satisfied(&self) -> bool {
+        let step = self.proposed.kind.gain_step_db();
+        if self.delta_db.iter().any(|d| !d.is_finite()) {
+            return false;
+        }
+        let epsilon = 1e-6;
+        for &i in self.proposed.kind.band_indices() {
+            let current = self.current.gains_db[i];
+            let gain = self.proposed.gains_db[i];
+            let movement = gain - current;
+            // Never trust a separately supplied delta. The safety gate derives
+            // movement from the two states it is actually authorizing.
+            if !gain.is_finite()
+                || !current.is_finite()
+                || (movement - self.delta_db[i]).abs() > epsilon
+                || movement.abs() > self.config.max_change_per_pass_db + epsilon
+                || (gain / step - (gain / step).round()).abs() > epsilon
+            {
+                return false;
+            }
+            let lo = self.config.max_cut_db;
+            let hi = self.config.max_boost_db;
+            if current < lo - epsilon {
+                // A state inherited from outside the limit may move toward the
+                // range by one pass. It may not move farther away or cross it.
+                if gain < current - epsilon || gain > lo + epsilon {
+                    return false;
+                }
+            } else if current > hi + epsilon {
+                if gain > current + epsilon || gain < hi - epsilon {
+                    return false;
+                }
+            } else if gain < lo - epsilon || gain > hi + epsilon {
+                return false;
+            }
+            // A null cap forbids boosting into the null; it does not require
+            // an already-boosted band to jump down to the cap in one pass.
+            if self.blocked_bands.contains(&i) && gain > current + epsilon {
+                return false;
+            }
+        }
+        let active = self.proposed.kind.band_indices();
+        active.windows(2).all(|pair| {
+            let a = pair[0];
+            let b = pair[1];
+            let current_slope = (self.current.gains_db[b] - self.current.gains_db[a]).abs();
+            let proposed_slope = (self.proposed.gains_db[b] - self.proposed.gains_db[a]).abs();
+            // Do not make a pre-existing console slope worse. A one-pass move
+            // out of an already-invalid state is allowed to improve it.
+            proposed_slope
+                <= (current_slope + epsilon).max(self.config.max_adjacent_delta_db + epsilon)
+        })
     }
 }
 
@@ -212,13 +270,10 @@ pub fn optimize(
     let delta: [f64; BAND_COUNT] =
         std::array::from_fn(|i| proposed.gains_db[i] - current.gains_db[i]);
     let bands_changed = delta.iter().filter(|d| d.abs() > 0.125).count();
-    let max_boost_used = proposed
-        .gains_db
-        .iter()
-        .cloned()
-        .fold(f64::NEG_INFINITY, f64::max)
-        .max(0.0);
-    let max_cut_used = proposed.gains_db.iter().cloned().fold(0.0, f64::min);
+    // "Used" means movement from the previous console state, not the absolute
+    // band value. A band already at +2 dB that moves to +3 dB used +1 dB.
+    let max_boost_used = delta.iter().cloned().fold(0.0, f64::max);
+    let max_cut_used = delta.iter().cloned().fold(0.0, f64::min);
 
     let blocked_bands: Vec<usize> = current
         .kind
@@ -377,8 +432,12 @@ fn objective(
         let r = model - target;
         sum += weight * r * r;
     }
-    for &v in g {
-        sum += cfg.regularization * v * v;
+    for (i, &v) in g.iter().enumerate() {
+        // Penalise movement from the current console state, not the absolute
+        // value. Otherwise a pre-existing +3 dB band is pulled toward zero even
+        // when the measurement says it is already correct.
+        let delta = v - current.gains_db[i];
+        sum += cfg.regularization * delta * delta;
     }
     for pair in current.kind.band_indices().windows(2) {
         let diff = g[pair[1]] - g[pair[0]];
@@ -416,7 +475,9 @@ fn gradient(
         .map(|(xi, c)| xi + c)
         .collect();
     for &j in current.kind.band_indices() {
-        grad[j] += 2.0 * cfg.regularization * g[j];
+        // `x` is the delta from the current state, which is what the objective
+        // regularises.
+        grad[j] += 2.0 * cfg.regularization * x[j];
     }
     for j in 0..BAND_COUNT {
         let mut lap = 0.0;
@@ -447,7 +508,12 @@ fn project(
         let mut changed = false;
         for &i in current.kind.band_indices() {
             let (lo, hi) = limits(i, current, cfg);
-            let clamped = g[i].clamp(lo, hi).min(caps[i]);
+            let mut clamped = g[i].clamp(lo, hi);
+            if clamped > caps[i] {
+                // A cap below the per-pass window is infeasible in one pass.
+                // Move toward it by at most one pass instead of jumping to it.
+                clamped = caps[i].max(lo);
+            }
             if (clamped - g[i]).abs() > 1e-12 {
                 g[i] = clamped;
                 changed = true;
@@ -477,13 +543,24 @@ fn project(
 }
 
 fn limits(index: usize, current: &GeqState, cfg: &OptimizerConfig) -> (f64, f64) {
-    let lo = (current.gains_db[index] - cfg.max_change_per_pass_db)
-        .max(cfg.max_cut_db)
-        .min(cfg.max_boost_db);
-    let hi = (current.gains_db[index] + cfg.max_change_per_pass_db)
-        .min(cfg.max_boost_db)
-        .max(cfg.max_cut_db);
-    (lo, hi)
+    let value = current.gains_db[index];
+    let kind = current.kind;
+    let abs_lo = cfg.max_cut_db.max(kind.min_gain_db());
+    let abs_hi = cfg.max_boost_db.min(kind.max_gain_db());
+
+    // If the console band is already outside the absolute range, do not let a
+    // single pass jump to the nearest legal value. Move toward the range by at
+    // most max_change_per_pass_db. The next pass can continue from there.
+    if value < abs_lo {
+        (value, (value + cfg.max_change_per_pass_db).min(abs_hi))
+    } else if value > abs_hi {
+        ((value - cfg.max_change_per_pass_db).max(abs_lo), value)
+    } else {
+        (
+            (value - cfg.max_change_per_pass_db).max(abs_lo),
+            (value + cfg.max_change_per_pass_db).min(abs_hi),
+        )
+    }
 }
 
 fn enforce_limits(
@@ -501,7 +578,14 @@ fn enforce_limits(
         let q_hi = (hi / step).floor() * step;
         let cap = (caps[i].min(hi) / step).floor() * step;
         let upper = q_hi.min(cap);
-        let lower = q_lo.min(upper);
+        // When the cap is below the per-pass window, move toward the cap by one
+        // pass instead of jumping to it. Setting the lower bound to the cap here
+        // was the source of the multi-pass limit violation.
+        let (lower, upper) = if upper < q_lo {
+            (q_lo, q_lo)
+        } else {
+            (q_lo, upper)
+        };
         state.gains_db[i] =
             geq::quantize_gain_for(state.gains_db[i], state.kind).clamp(lower, upper);
     }

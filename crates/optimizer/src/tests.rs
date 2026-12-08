@@ -236,8 +236,10 @@ fn true_curve_kind_is_modelled_separately() {
         max_change_per_pass_db: 8.0,
         ..OptimizerConfig::default()
     };
-    let mut current = GeqState::default();
-    current.kind = GeqType::TrueCurve;
+    let current = GeqState {
+        kind: GeqType::TrueCurve,
+        ..GeqState::default()
+    };
     let p = run(&measured, &TargetCurve::flat(), &current, &cfg);
     assert_eq!(p.proposed.kind, GeqType::TrueCurve);
     assert!(p.improvement_db() > 0.5);
@@ -280,4 +282,183 @@ fn respects_a_known_console_state() {
     // The cut at 250 Hz should deepen, not be forgotten.
     assert!(p.proposed.gains_db[11] < current.gains_db[11]);
     assert!((p.proposed.gains_db[11] - current.gains_db[11]).abs() <= 6.0 + 1e-9);
+}
+
+#[test]
+fn band_outside_the_absolute_range_moves_only_one_pass() {
+    let mut current = GeqState::default();
+    current.gains_db[7] = -12.0; // 100 Hz is already below the -6 dB limit
+    let cfg = OptimizerConfig {
+        max_cut_db: -6.0,
+        max_change_per_pass_db: 2.0,
+        ..OptimizerConfig::default()
+    };
+    let (lo, hi) = limits(7, &current, &cfg);
+    assert!((lo + 12.0).abs() < 1e-9, "lo={lo}");
+    assert!((hi + 10.0).abs() < 1e-9, "hi={hi}");
+
+    let mut state = current.clone();
+    state.gains_db[7] = -6.0;
+    let caps = [cfg.max_boost_db; BAND_COUNT];
+    enforce_limits(&mut state, &current, &cfg, &caps);
+    assert!(
+        (state.gains_db[7] + 10.0).abs() < 1e-9,
+        "a legal target must not be jumped to in one pass: {}",
+        state.gains_db[7]
+    );
+}
+
+#[test]
+fn null_cap_never_forces_a_multi_pass_jump() {
+    let mut current = GeqState::default();
+    current.gains_db[17] = 5.0; // 1 kHz, above the +3 dB limit and a null cap
+    let cfg = OptimizerConfig {
+        max_change_per_pass_db: 2.0,
+        ..OptimizerConfig::default()
+    };
+    let mut caps = [cfg.max_boost_db; BAND_COUNT];
+    caps[17] = 0.0;
+    let mut state = current.clone();
+    state.gains_db[17] = 0.0;
+    enforce_limits(&mut state, &current, &cfg, &caps);
+    assert!(
+        (state.gains_db[17] - 3.0).abs() < 1e-9,
+        "moved {} dB in one pass",
+        state.gains_db[17] - current.gains_db[17]
+    );
+}
+
+#[test]
+fn max_boost_reports_movement_not_absolute_band_value() {
+    let measured = response(|f| -bump(f, 100.0, 5.0, 0.5));
+    let mut current = GeqState::default();
+    // Start every band at +2 dB. Any legal move toward +3 dB is therefore
+    // only +1 dB of movement, while the absolute value is 3 dB.
+    current.gains_db.fill(2.0);
+    let cfg = OptimizerConfig {
+        max_change_per_pass_db: 6.0,
+        ..OptimizerConfig::default()
+    };
+    let p = run(&measured, &TargetCurve::flat(), &current, &cfg);
+    assert!(
+        p.max_boost_used_db <= 1.0 + 1e-9,
+        "reported absolute boost instead of movement: {}",
+        p.max_boost_used_db
+    );
+}
+
+#[test]
+fn existing_band_gain_is_not_pulled_to_zero_by_regularization() {
+    let measured = response(|_| 0.0);
+    let mut current = GeqState::default();
+    current.gains_db[7] = 3.0; // 100 Hz, already within the +3 dB limit
+    let cfg = OptimizerConfig {
+        max_change_per_pass_db: 6.0,
+        ..OptimizerConfig::default()
+    };
+    let p = run(&measured, &TargetCurve::flat(), &current, &cfg);
+    assert!(
+        (p.proposed.gains_db[7] - 3.0).abs() <= 0.25 + 1e-9,
+        "regularization pulled an existing correct band to {}",
+        p.proposed.gains_db[7]
+    );
+}
+
+#[test]
+fn out_of_range_band_can_move_toward_the_limit_through_the_gate() {
+    let measured = response(|_| 0.0);
+    let mut current = GeqState::default();
+    current.gains_db[7] = -12.0; // below the -6 dB absolute limit
+    let cfg = OptimizerConfig {
+        max_cut_db: -6.0,
+        max_change_per_pass_db: 2.0,
+        max_adjacent_delta_db: 2.5,
+        ..OptimizerConfig::default()
+    };
+    let p = run(&measured, &TargetCurve::flat(), &current, &cfg);
+    assert!(
+        (p.proposed.gains_db[7] + 10.0).abs() < 1e-6,
+        "expected one 2 dB step toward the range, got {}",
+        p.proposed.gains_db[7]
+    );
+    assert!(
+        p.constraints_satisfied(),
+        "a one-pass recovery move must not be rejected by the apply gate"
+    );
+}
+
+#[test]
+fn constraints_satisfied_rejects_a_delta_that_disagrees_with_the_states() {
+    let measured = response(|f| bump(f, 1000.0, 6.0, 0.6));
+    let cfg = OptimizerConfig {
+        max_change_per_pass_db: 6.0,
+        max_boost_db: 6.0,
+        max_cut_db: -6.0,
+        max_adjacent_delta_db: 6.0,
+        ..OptimizerConfig::default()
+    };
+    let mut p = run(&measured, &TargetCurve::flat(), &GeqState::default(), &cfg);
+    p.proposed.gains_db.fill(0.0);
+    p.delta_db.fill(0.0);
+    p.proposed.gains_db[7] = 3.0;
+    p.delta_db[7] = 0.0; // the states actually moved 3 dB
+    assert!(!p.constraints_satisfied());
+}
+
+#[test]
+fn constraints_satisfied_rejects_adjacency_even_when_the_step_is_legal() {
+    let measured = response(|f| bump(f, 1000.0, 6.0, 0.6));
+    let cfg = OptimizerConfig {
+        max_change_per_pass_db: 6.0,
+        max_boost_db: 6.0,
+        max_cut_db: -6.0,
+        max_adjacent_delta_db: 1.5,
+        ..OptimizerConfig::default()
+    };
+    let mut p = run(&measured, &TargetCurve::flat(), &GeqState::default(), &cfg);
+    assert!(p.constraints_satisfied());
+    p.proposed.gains_db.fill(0.0);
+    p.delta_db.fill(0.0);
+    p.proposed.gains_db[7] = 3.0;
+    p.delta_db[7] = 3.0; // legal absolute value and legal per-pass step
+    p.proposed.gains_db[8] = 0.0;
+    assert!(
+        !p.constraints_satisfied(),
+        "a 3 dB adjacent slope must be rejected by the 1.5 dB limit"
+    );
+}
+
+#[test]
+fn constraints_satisfied_rejects_unquantized_gain() {
+    let measured = response(|f| bump(f, 1000.0, 6.0, 0.6));
+    let cfg = OptimizerConfig {
+        max_change_per_pass_db: 6.0,
+        max_boost_db: 6.0,
+        max_cut_db: -6.0,
+        max_adjacent_delta_db: 6.0,
+        ..OptimizerConfig::default()
+    };
+    let mut p = run(&measured, &TargetCurve::flat(), &GeqState::default(), &cfg);
+    p.proposed.gains_db.fill(0.0);
+    p.delta_db.fill(0.0);
+    p.proposed.gains_db[7] = 1.1; // not a multiple of the 0.25 dB step
+    p.delta_db[7] = 1.1;
+    assert!(!p.constraints_satisfied());
+}
+
+#[test]
+fn constraints_satisfied_rejects_a_manual_violation() {
+    let measured = response(|f| bump(f, 1000.0, 6.0, 0.6));
+    let cfg = OptimizerConfig {
+        max_change_per_pass_db: 6.0,
+        ..OptimizerConfig::default()
+    };
+    let mut p = run(&measured, &TargetCurve::flat(), &GeqState::default(), &cfg);
+    assert!(
+        p.constraints_satisfied(),
+        "generated proposal should be legal"
+    );
+    p.proposed.gains_db[17] = 6.0;
+    p.delta_db[17] = 6.0;
+    assert!(!p.constraints_satisfied());
 }

@@ -27,6 +27,9 @@ pub struct AudioFrameEvent {
     pub dt_s: f64,
 }
 
+// The frame variant is intentionally inline: this is the 20 Hz audio hot path,
+// and boxing every analysis frame would add an allocation for no safety gain.
+#[allow(clippy::large_enum_variant)]
 pub enum AudioEvent {
     Status(EngineStatus),
     Frame(AudioFrameEvent),

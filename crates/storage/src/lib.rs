@@ -8,6 +8,7 @@
 //! There is no cloud component and no automatic upload.
 
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -38,24 +39,36 @@ pub enum StorageError {
     NotFound(PathBuf),
     #[error("invalid identifier {0:?}")]
     InvalidId(String),
+    #[error(
+        "unsupported schema version {found} in {path} (this build supports up to {supported})"
+    )]
+    UnsupportedSchema {
+        path: PathBuf,
+        found: u32,
+        supported: u32,
+    },
     #[error("the home directory is not available")]
     NoHome,
 }
 
+/// Bump this when an on-disk record changes shape. Older files are accepted
+/// because every new field has a serde default; newer files are refused rather
+/// than silently misread.
+pub const SCHEMA_VERSION: u32 = 1;
+
+fn current_schema_version() -> u32 {
+    SCHEMA_VERSION
+}
+
 pub type Result<T> = std::result::Result<T, StorageError>;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum MeasurementSource {
     /// WING RTA streamed over the native network protocol. No USB cable.
+    #[default]
     WingNetwork,
     /// CoreAudio capture from the WING USB interface (fallback).
     UsbAudio,
-}
-
-impl Default for MeasurementSource {
-    fn default() -> Self {
-        Self::WingNetwork
-    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -103,6 +116,13 @@ pub struct AppSettings {
     pub measurement_source: MeasurementSource,
     /// WING input channel carrying the reference microphone (1-based).
     pub mic_channel: u8,
+    /// The operator has confirmed phantom power and input identity. The
+    /// controller's verified property map does not expose a phantom node, so
+    /// this is an explicit preflight gate rather than a guessed read.
+    pub mic_preflight_confirmed: bool,
+    /// The USB path has its own identity confirmation. It is separate from the
+    /// WING-network confirmation because the device and channel differ.
+    pub usb_preflight_confirmed: bool,
     pub auto_passes: u8,
     pub oscillator_index: u8,
     pub oscillator_mode: String,
@@ -123,6 +143,8 @@ pub struct AppSettings {
     pub calibration_file: Option<String>,
     pub last_measurement_id: Option<String>,
     pub last_snapshot_id: Option<String>,
+    #[serde(default = "current_schema_version")]
+    pub schema_version: u32,
 }
 
 impl Default for AppSettings {
@@ -133,6 +155,8 @@ impl Default for AppSettings {
             input_channel: 0,
             measurement_source: MeasurementSource::WingNetwork,
             mic_channel: 1,
+            mic_preflight_confirmed: false,
+            usb_preflight_confirmed: false,
             auto_passes: 3,
             oscillator_index: 1,
             oscillator_mode: "PINK".into(),
@@ -151,6 +175,7 @@ impl Default for AppSettings {
             calibration_file: None,
             last_measurement_id: None,
             last_snapshot_id: None,
+            schema_version: SCHEMA_VERSION,
         }
     }
 }
@@ -161,6 +186,8 @@ pub struct SavedCurve {
     pub created_epoch_s: i64,
     pub modified_epoch_s: i64,
     pub curve: TargetCurve,
+    #[serde(default = "current_schema_version")]
+    pub schema_version: u32,
 }
 
 impl SavedCurve {
@@ -171,6 +198,7 @@ impl SavedCurve {
             created_epoch_s: now,
             modified_epoch_s: now,
             curve,
+            schema_version: SCHEMA_VERSION,
         }
     }
 }
@@ -185,6 +213,66 @@ pub struct GeqSnapshot {
     pub point: Option<InsertPoint>,
     pub note: String,
     pub console: Option<ConsoleIdentity>,
+    #[serde(default = "current_schema_version")]
+    pub schema_version: u32,
+}
+
+/// A write that was started but whose outcome was not durably confirmed. The
+/// record is written before the console is touched; on startup it becomes a
+/// recovery snapshot, never an automatic write.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PendingApply {
+    pub id: String,
+    pub created_epoch_s: i64,
+    pub slot: u8,
+    /// State read from the console immediately before the write.
+    pub before: GeqState,
+    /// State the app intended to write. Kept for diagnosis and comparison.
+    pub proposed: GeqState,
+    pub destination: Option<Destination>,
+    pub point: InsertPoint,
+    pub note: String,
+    pub console: Option<ConsoleIdentity>,
+    #[serde(default = "current_schema_version")]
+    pub schema_version: u32,
+}
+
+impl PendingApply {
+    /// The before-state as a normal snapshot. Recovery is a reviewed restore,
+    /// never an automatic write.
+    pub fn recovery_snapshot(&self) -> GeqSnapshot {
+        let mut snapshot = GeqSnapshot::new(
+            self.slot,
+            self.before.clone(),
+            self.destination,
+            Some(self.point),
+            format!("Recovery: {} ({})", self.note, self.id),
+        );
+        snapshot.console = self.console.clone();
+        snapshot
+    }
+
+    pub fn new(
+        slot: u8,
+        before: GeqState,
+        proposed: GeqState,
+        destination: Option<Destination>,
+        point: InsertPoint,
+        note: impl Into<String>,
+    ) -> Self {
+        Self {
+            id: unique_id("pending", &format!("fx{slot}")),
+            created_epoch_s: now_s(),
+            slot,
+            before,
+            proposed,
+            destination,
+            point,
+            note: note.into(),
+            console: None,
+            schema_version: SCHEMA_VERSION,
+        }
+    }
 }
 
 impl GeqSnapshot {
@@ -204,6 +292,7 @@ impl GeqSnapshot {
             point,
             note: note.into(),
             console: None,
+            schema_version: SCHEMA_VERSION,
         }
     }
 }
@@ -223,6 +312,8 @@ pub struct SavedMeasurement {
     pub point: Option<InsertPoint>,
     pub geq: Option<GeqState>,
     pub note: String,
+    #[serde(default = "current_schema_version")]
+    pub schema_version: u32,
 }
 
 impl SavedMeasurement {
@@ -239,6 +330,7 @@ impl SavedMeasurement {
             point: None,
             geq: None,
             note: String::new(),
+            schema_version: SCHEMA_VERSION,
         }
     }
 }
@@ -262,6 +354,8 @@ pub struct SavedResult {
     pub rms_after_db: f64,
     pub applied: bool,
     pub warnings: Vec<String>,
+    #[serde(default = "current_schema_version")]
+    pub schema_version: u32,
 }
 
 impl SavedResult {
@@ -282,6 +376,7 @@ impl SavedResult {
             rms_after_db: 0.0,
             applied: false,
             warnings: Vec::new(),
+            schema_version: SCHEMA_VERSION,
         }
     }
 }
@@ -316,6 +411,32 @@ impl Storage {
 
     pub fn root(&self) -> &Path {
         &self.root
+    }
+
+    /// Durable record of a console write that has not been confirmed. There is
+    /// at most one; a new apply cannot start while an older journal is pending.
+    pub fn load_pending_apply(&self) -> Result<Option<PendingApply>> {
+        let path = self.root.join("pending-apply.json");
+        if !path.exists() {
+            return Ok(None);
+        }
+        read_json(&path).map(Some)
+    }
+
+    pub fn save_pending_apply(&self, pending: &PendingApply) -> Result<PathBuf> {
+        validate_id(&pending.id)?;
+        let path = self.root.join("pending-apply.json");
+        write_json(&path, pending)?;
+        Ok(path)
+    }
+
+    pub fn clear_pending_apply(&self) -> Result<()> {
+        let path = self.root.join("pending-apply.json");
+        match fs::remove_file(&path) {
+            Ok(()) => Ok(()),
+            Err(source) if source.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(source) => Err(StorageError::Io { path, source }),
+        }
     }
 
     pub fn load_settings(&self) -> Result<AppSettings> {
@@ -453,18 +574,37 @@ fn write_json<T: Serialize>(path: &Path, value: &T) -> Result<()> {
         source,
     })?;
     let tmp = path.with_extension("json.tmp");
-    fs::write(&tmp, data).map_err(|source| StorageError::Io {
+    let mut file = fs::File::create(&tmp).map_err(|source| StorageError::Io {
         path: tmp.clone(),
         source,
     })?;
+    file.write_all(&data).map_err(|source| StorageError::Io {
+        path: tmp.clone(),
+        source,
+    })?;
+    // Flush the file contents before the rename. Without this, a power loss
+    // can leave a renamed but empty file even though the old file was valid.
+    file.sync_all().map_err(|source| StorageError::Io {
+        path: tmp.clone(),
+        source,
+    })?;
+    drop(file);
     fs::rename(&tmp, path).map_err(|source| StorageError::Io {
         path: path.to_path_buf(),
         source,
     })?;
+    // Persist the directory entry too. This is a no-op on filesystems that do
+    // not support directory fsync, and is available on the macOS target.
+    #[cfg(unix)]
+    if let Some(parent) = path.parent() {
+        if let Ok(dir) = fs::File::open(parent) {
+            let _ = dir.sync_all();
+        }
+    }
     Ok(())
 }
 
-fn read_json<T: DeserializeOwned>(path: &Path) -> Result<T> {
+fn read_json<T: DeserializeOwned + Versioned>(path: &Path) -> Result<T> {
     let data = fs::read(path).map_err(|source| {
         if source.kind() == std::io::ErrorKind::NotFound {
             StorageError::NotFound(path.to_path_buf())
@@ -475,13 +615,21 @@ fn read_json<T: DeserializeOwned>(path: &Path) -> Result<T> {
             }
         }
     })?;
-    serde_json::from_slice(&data).map_err(|source| StorageError::Json {
+    let value: T = serde_json::from_slice(&data).map_err(|source| StorageError::Json {
         path: path.to_path_buf(),
         source,
-    })
+    })?;
+    if value.schema_version() > SCHEMA_VERSION {
+        return Err(StorageError::UnsupportedSchema {
+            path: path.to_path_buf(),
+            found: value.schema_version(),
+            supported: SCHEMA_VERSION,
+        });
+    }
+    Ok(value)
 }
 
-fn list_json<T: DeserializeOwned + HasCreated>(dir: &Path) -> Result<Vec<T>> {
+fn list_json<T: DeserializeOwned + HasCreated + Versioned>(dir: &Path) -> Result<Vec<T>> {
     let mut out = Vec::new();
     let entries = match fs::read_dir(dir) {
         Ok(entries) => entries,
@@ -502,14 +650,63 @@ fn list_json<T: DeserializeOwned + HasCreated>(dir: &Path) -> Result<Vec<T>> {
         if path.extension().and_then(|e| e.to_str()) != Some("json") {
             continue;
         }
-        out.push(read_json::<T>(&path)?);
+        match read_json::<T>(&path) {
+            Ok(value) => out.push(value),
+            // A single interrupted or hand-edited file must not make every
+            // other saved measurement, snapshot or result disappear from the
+            // UI. Leave the bad file in place for diagnosis and keep loading.
+            Err(StorageError::Json { .. }) | Err(StorageError::UnsupportedSchema { .. }) => {
+                eprintln!("skipping unreadable session file {}", path.display());
+            }
+            Err(error) => return Err(error),
+        }
     }
-    out.sort_by(|a, b| b.created_epoch_s().cmp(&a.created_epoch_s()));
+    out.sort_by_key(|a| std::cmp::Reverse(a.created_epoch_s()));
     Ok(out)
+}
+
+trait Versioned {
+    fn schema_version(&self) -> u32;
+}
+
+impl Versioned for AppSettings {
+    fn schema_version(&self) -> u32 {
+        self.schema_version
+    }
+}
+
+impl Versioned for PendingApply {
+    fn schema_version(&self) -> u32 {
+        self.schema_version
+    }
 }
 
 trait HasCreated {
     fn created_epoch_s(&self) -> i64;
+}
+
+impl Versioned for SavedCurve {
+    fn schema_version(&self) -> u32 {
+        self.schema_version
+    }
+}
+
+impl Versioned for GeqSnapshot {
+    fn schema_version(&self) -> u32 {
+        self.schema_version
+    }
+}
+
+impl Versioned for SavedMeasurement {
+    fn schema_version(&self) -> u32 {
+        self.schema_version
+    }
+}
+
+impl Versioned for SavedResult {
+    fn schema_version(&self) -> u32 {
+        self.schema_version
+    }
 }
 
 impl HasCreated for SavedCurve {

@@ -236,7 +236,7 @@ impl MeasurementSession {
                 continue;
             }
             let mean = self.sum_power[i] / self.weight_s;
-            if !(mean > 0.0) {
+            if !mean.is_finite() || mean <= 0.0 {
                 continue;
             }
             mean_power[i] = mean;

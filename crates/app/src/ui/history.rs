@@ -41,7 +41,7 @@ impl AutoEqApp {
                     .color(MUTED),
                 );
                 ui.add_space(10.0);
-                if ui.add(accent_button("Open room tune")).clicked() {
+                if ui.add(accent_button("Open tonal tune")).clicked() {
                     self.tab = Tab::Start;
                 }
             });
@@ -83,7 +83,7 @@ impl AutoEqApp {
         card(ui, "Measurements", |ui| {
             if self.measurements.is_empty() {
                 ui.label(
-                    RichText::new("No saved measurements yet. A room tune will appear here.")
+                    RichText::new("No saved measurements yet. A tonal tune will appear here.")
                         .size(11.0)
                         .color(MUTED),
                 );

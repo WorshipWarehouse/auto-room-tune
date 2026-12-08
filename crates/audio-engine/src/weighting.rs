@@ -5,20 +5,15 @@
 
 use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Weighting {
     A,
     B,
     C,
+    /// The AutoEQ path must be unweighted before any correction is derived.
+    #[default]
     Z,
-}
-
-impl Default for Weighting {
-    fn default() -> Self {
-        // The AutoEQ path must be unweighted before any correction is derived.
-        Weighting::Z
-    }
 }
 
 impl Weighting {

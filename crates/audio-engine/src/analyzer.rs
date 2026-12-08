@@ -332,7 +332,7 @@ impl Analyzer {
 
         let weight_idx = self.config.weighting.index();
         let display_weight = &self.weight_power[weight_idx];
-        for k in 0..self.n_bins {
+        for (k, &weight) in display_weight.iter().enumerate().take(self.n_bins) {
             // Power, not magnitude: `norm()` would square-root the spectrum and
             // halve every level in dB.
             let mut p = self.scratch[k].norm_sqr();
@@ -341,7 +341,7 @@ impl Analyzer {
             }
             let pz = p / self.win_norm * self.mic_lin[k];
             self.power_z[k] = pz;
-            self.power_display[k] = pz * display_weight[k];
+            self.power_display[k] = pz * weight;
         }
 
         // Broadband powers under every weighting, from the same block.

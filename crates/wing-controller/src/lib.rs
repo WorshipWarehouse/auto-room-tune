@@ -774,7 +774,7 @@ impl<T: WingTransport> WingController<T> {
             reason: format!("unknown type {kind_token:?}"),
         })?;
         let mut gains = [0.0; BAND_COUNT];
-        for i in 0..BAND_COUNT {
+        for (i, gain) in gains.iter_mut().enumerate() {
             let raw = self
                 .transport
                 .read_value(nodes.band_ids[i])?
@@ -782,7 +782,7 @@ impl<T: WingTransport> WingController<T> {
                 .ok_or_else(|| {
                     WingError::InvalidValue(format!("GEQ band {} is not numeric", band_label(i)))
                 })?;
-            gains[i] = quantize_gain(raw.clamp(MIN_GAIN_DB, MAX_GAIN_DB));
+            *gain = quantize_gain(raw.clamp(MIN_GAIN_DB, MAX_GAIN_DB));
         }
         let trim = if let Some(id) = nodes.trim_id {
             self.transport.read_value(id)?.as_f64().unwrap_or(0.0)

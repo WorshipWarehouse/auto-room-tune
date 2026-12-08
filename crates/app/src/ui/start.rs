@@ -8,10 +8,36 @@ impl AutoEqApp {
     pub(crate) fn ui_start(&mut self, ui: &mut egui::Ui) {
         page_header(
             ui,
-            "Guided room tuning",
-            "Tune your room",
+            "Guided tonal balance",
+            "Shape the tonal balance",
             "Three steps, one wireless connection. The app listens through the WING, writes the correction, and checks the result.",
         );
+
+        if let Some(pending) = self.pending_apply_recovery.clone() {
+            let mut recover = false;
+            card(ui, "Recovery needed", |ui| {
+                ui.label(
+                    RichText::new(format!(
+                        "An unfinished GEQ write to FX{} is recorded.",
+                        pending.slot
+                    ))
+                    .color(WARN)
+                    .strong(),
+                );
+                ui.label(
+                    "Save the before-state recovery snapshot now, or it is already in History. \
+                     Connect the WING, select the same target, and restore it before applying \
+                     another correction. New writes stay blocked until the journal is cleared.",
+                );
+                if ui.button("Save recovery snapshot").clicked() {
+                    recover = true;
+                }
+            });
+            if recover {
+                self.recover_pending_apply();
+            }
+            ui.add_space(8.0);
+        }
 
         let current = if self.identity.is_none() {
             Some(Tab::Setup)
@@ -187,7 +213,7 @@ impl AutoEqApp {
                 "03",
                 "Apply",
                 &format!(
-                    "The app writes a safe {}-band correction, verifies every band, and tells you when the room is ready.",
+                    "The app writes a safe {}-band correction, verifies every band, and tells you when the tonal balance is ready.",
                     self.correction_band_count()
                 ),
             );
@@ -222,12 +248,13 @@ impl AutoEqApp {
             {
                 auto_card_intro(
                     ui,
-                    "● AUTOMATIC ROOM TUNE",
+                    "● AUTOMATIC TONAL TUNE",
                     ACCENT,
                     "HANDS-FREE · WIRELESS",
                     phase.label(),
-                    "You can leave the room. The WING is playing the test noise, and this \
-                     app is listening, correcting and checking its own work.",
+                    "The WING is playing the test noise while this app listens, corrects and \
+                     checks its own work. Stay with the console: there is no console-side \
+                     dead-man switch yet.",
                     true,
                 );
                 ui.add_space(12.0);
@@ -274,7 +301,7 @@ impl AutoEqApp {
                 auto_card_intro(
                     ui,
                     if done {
-                        "● ROOM TUNED"
+                        "● TONAL BALANCE TUNED"
                     } else {
                         "● AUTOMATIC TUNE STOPPED"
                     },
@@ -335,7 +362,7 @@ impl AutoEqApp {
                 if !self.wants_rta() {
                     auto_card_intro(
                         ui,
-                        "● AUTOMATIC ROOM TUNE",
+                        "● AUTOMATIC TONAL TUNE",
                         ACCENT,
                         "",
                         "Automatic tune needs the wireless RTA",
@@ -358,14 +385,15 @@ impl AutoEqApp {
                 }
                 auto_card_intro(
                     ui,
-                    "● AUTOMATIC ROOM TUNE",
+                    "● AUTOMATIC TONAL TUNE",
                     ACCENT,
                     "ONE CONFIRMATION · HANDS-FREE",
-                    "Let the app tune the room",
+                    "Let the app tune the tonal balance",
                     &format!(
                         "The WING plays pink noise. The app sets the mic gain, listens through the \
                          console's network RTA, writes a safe {}-band correction, and verifies it. \
-                         You can leave the room; macOS notifies you when the room is ready.",
+                         Stay with the console; there is no dead-man switch yet. macOS notifies \
+                         you when the run is ready.",
                         self.correction_band_count()
                     ),
                     false,

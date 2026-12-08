@@ -2,6 +2,10 @@
 //! never freeze the UI. Every mutating command is explicit; the controller's
 //! write gate is enabled only after the user confirms an action.
 
+// The worker tests sit beside the state machine they exercise; moving them to
+// the bottom of this file would separate the assertions from their helpers.
+#![allow(clippy::items_after_test_module)]
+
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Arc;
@@ -437,7 +441,13 @@ fn same_geq_shape(before: &GeqState, after: &GeqState) -> bool {
 pub enum WingCommand {
     Scan,
     Connect(String),
-    Disconnect,
+    /// Restore the console state captured for the active/inactive measurement
+    /// before closing the session. The worker also falls back to the snapshot
+    /// it captured while preparing an automatic run.
+    Disconnect {
+        rta: Option<RtaConfig>,
+        input_gain: Option<(u8, f64)>,
+    },
     CheckConnection,
     RefreshInventory,
     ListGeqSlots,
@@ -460,6 +470,16 @@ pub enum WingCommand {
     SetInputGain {
         channel: u8,
         gain_db: f64,
+    },
+    /// One correlated cleanup transaction for an automatic run. The worker
+    /// mutes, restores the preamp/oscillator/RTA, and returns a single ack so
+    /// an older gain or RTA event cannot satisfy this run's restore.
+    RestoreAutoState {
+        token: u64,
+        index: u8,
+        rta: Option<RtaConfig>,
+        input_gain: Option<(u8, f64)>,
+        oscillator: Option<OscillatorConfig>,
     },
     PrepareAuto {
         run_id: u64,
@@ -555,6 +575,10 @@ pub enum WingEvent {
     Scanned(Vec<DiscoveredConsole>),
     Connected(ConsoleIdentity),
     Disconnected,
+    /// A disconnect completed, but the console could not be fully restored.
+    /// Kept separate from `Error` so the subsequent `Disconnected` event cannot
+    /// overwrite the warning with an optimistic success toast.
+    DisconnectWarning(String),
     Inventory(Vec<StripInfo>),
     GeqSlots(Vec<GeqSlot>),
     GeqRead {
@@ -570,9 +594,15 @@ pub enum WingEvent {
     RtaConfig(Result<RtaConfig, String>),
     RtaRestored(Result<(), String>),
     InputGain(Result<f64, String>),
+    AutoStateRestored {
+        token: u64,
+        errors: Vec<String>,
+    },
     AutoPrepared {
         run_id: u64,
-        result: Result<(RtaConfig, f64), String>,
+        /// Previous RTA, previous preamp gain, and the oscillator state that
+        /// must be put back when the run ends.
+        result: Result<(RtaConfig, f64, OscillatorState), String>,
     },
     /// Sent after the center sweep repoints the console RTA and before the
     /// test noise starts. The app keeps this so a lost connection can restore
@@ -974,7 +1004,7 @@ fn ensure_other_oscillator_muted(
         if !state.muted {
             return Err(format!(
                 "OSC{index} is still unmuted ({} at {:+.1} dB). Mute it on the WING before \
-                 measuring; its signal would be included in the room correction.",
+                 measuring; its signal would be included in the tonal correction.",
                 state.mode, state.level_db
             ));
         }
@@ -1017,9 +1047,12 @@ fn restore_pans(
 fn restore_solo_pans(
     controller: &mut WingController<LibwingTransport>,
     solo_pans: &mut Option<Vec<(u8, f64)>>,
-) {
-    if let Some(pans) = solo_pans.take() {
-        let _ = restore_pans(controller, &pans);
+) -> Option<String> {
+    match solo_pans.take() {
+        Some(pans) => restore_pans(controller, &pans)
+            .err()
+            .map(|e| format!("could not restore the soloed channel pans: {e}")),
+        None => None,
     }
 }
 
@@ -1097,7 +1130,11 @@ fn run(commands: Receiver<WingCommand>, events: Sender<WingEvent>, cancel: Arc<A
                 let _ = controller.stop_oscillator(1);
                 let _ = controller.stop_oscillator(2);
                 controller.set_writes_enabled(true);
-                restore_solo_pans(&mut controller, &mut solo_pans);
+                if let Some(error) = restore_solo_pans(&mut controller, &mut solo_pans) {
+                    // There is no UI left to warn after ShutdownComplete, but
+                    // never discard the failure silently in a support log.
+                    eprintln!("shutdown cleanup warning: {error}");
+                }
                 if let Some(config) = prepared_rta_previous.take() {
                     // A close while PrepareAuto was still in flight has no
                     // snapshot in the UI yet; the worker owns the last known
@@ -1131,12 +1168,39 @@ fn run(commands: Receiver<WingCommand>, events: Sender<WingEvent>, cancel: Arc<A
                     }
                 }
             }
-            WingCommand::Disconnect => {
+            WingCommand::Disconnect { rta, input_gain } => {
+                // Mute first, then restore every state the app may have changed
+                // while the session was open. A disconnect is not a cleanup
+                // shortcut: it must leave the console as it was found.
                 let _ = controller.stop_oscillator(1);
                 let _ = controller.stop_oscillator(2);
                 controller.set_writes_enabled(true);
-                restore_solo_pans(&mut controller, &mut solo_pans);
+                let mut restore_error: Option<String> = None;
+                if let Some((channel, gain_db)) = input_gain {
+                    if let Err(e) = controller.set_input_gain(channel, gain_db) {
+                        restore_error = Some(format!("could not restore the mic preamp: {e}"));
+                    }
+                }
+                let restore = match rta {
+                    Some(config) => {
+                        prepared_rta_previous = None;
+                        Some(config)
+                    }
+                    None => prepared_rta_previous.take(),
+                };
+                if let Some(config) = restore {
+                    if let Err(e) = controller.restore_rta_config(&config) {
+                        let message = format!("could not restore the WING RTA settings: {e}");
+                        restore_error.get_or_insert(message);
+                    }
+                }
+                if let Some(message) = restore_solo_pans(&mut controller, &mut solo_pans) {
+                    restore_error.get_or_insert(message);
+                }
                 controller.set_writes_enabled(false);
+                if let Some(message) = restore_error {
+                    let _ = events.send(WingEvent::DisconnectWarning(message));
+                }
                 controller.disconnect();
                 let _ = events.send(WingEvent::Disconnected);
             }
@@ -1232,12 +1296,51 @@ fn run(commands: Receiver<WingCommand>, events: Sender<WingEvent>, cancel: Arc<A
                 let result = controller.set_input_gain(channel, gain_db).map_err(err);
                 let _ = events.send(WingEvent::InputGain(result));
             }
+            WingCommand::RestoreAutoState {
+                token,
+                index,
+                rta,
+                input_gain,
+                oscillator,
+            } => {
+                // Mute before any restore. The command is one transaction from
+                // the app's point of view, so it returns one correlated ack.
+                let _ = controller.stop_oscillator(index);
+                controller.set_writes_enabled(true);
+                let mut errors = Vec::new();
+                if let Some((channel, gain_db)) = input_gain {
+                    if let Err(e) = controller.set_input_gain(channel, gain_db) {
+                        errors.push(format!("could not restore the mic preamp: {e}"));
+                    }
+                }
+                if let Some(config) = oscillator {
+                    if let Err(e) = controller.configure_oscillator(
+                        config.index,
+                        &config.mode,
+                        config.frequency_hz,
+                        config.level_db,
+                    ) {
+                        errors.push(format!("could not restore the oscillator: {e}"));
+                    }
+                }
+                let _ = controller.stop_oscillator(index);
+                if let Some(config) = rta {
+                    if let Err(e) = controller.restore_rta_config(&config) {
+                        errors.push(format!("could not restore the WING RTA: {e}"));
+                    } else {
+                        prepared_rta_previous = None;
+                    }
+                }
+                controller.set_writes_enabled(false);
+                let _ = events.send(WingEvent::AutoStateRestored { token, errors });
+            }
             WingCommand::PrepareAuto {
                 run_id,
                 rta_channel,
                 oscillator,
             } => {
                 let mut previous: Option<RtaConfig> = None;
+                let mut previous_oscillator: Option<OscillatorState> = None;
                 let result = (|| {
                     ensure_other_oscillator_muted(&mut controller, oscillator.index)?;
                     previous = Some(
@@ -1246,6 +1349,11 @@ fn run(commands: Receiver<WingCommand>, events: Sender<WingEvent>, cancel: Arc<A
                             .map_err(err)?,
                     );
                     let gain = controller.read_input_gain(rta_channel).map_err(err)?;
+                    // Capture the selected oscillator before changing its mode,
+                    // frequency or level. Stop only restores the level today;
+                    // the audit correctly requires the whole settings snapshot.
+                    let prior = controller.read_oscillator(oscillator.index).map_err(err)?;
+                    previous_oscillator = Some(prior.clone());
                     controller
                         .configure_oscillator(
                             oscillator.index,
@@ -1255,15 +1363,24 @@ fn run(commands: Receiver<WingCommand>, events: Sender<WingEvent>, cancel: Arc<A
                         )
                         .map_err(err)?;
                     controller.start_oscillator(oscillator.index).map_err(err)?;
-                    Ok((previous.clone().unwrap(), gain))
+                    Ok((previous.clone().unwrap(), gain, prior))
                 })();
                 if result.is_err() {
                     let _ = controller.stop_oscillator(oscillator.index);
+                    if let Some(prior) = previous_oscillator {
+                        let _ = controller.configure_oscillator(
+                            prior.index,
+                            &prior.mode,
+                            prior.frequency_hz,
+                            prior.level_db,
+                        );
+                        let _ = controller.stop_oscillator(prior.index);
+                    }
                     if let Some(config) = previous {
                         let _ = controller.restore_rta_config(&config);
                     }
                 }
-                if let Ok((previous, _)) = &result {
+                if let Ok((previous, _, _)) = &result {
                     prepared_rta_previous = Some(previous.clone());
                 }
                 let _ = events.send(WingEvent::AutoPrepared { run_id, result });
@@ -1441,6 +1558,7 @@ fn run(commands: Receiver<WingCommand>, events: Sender<WingEvent>, cancel: Arc<A
     }
 }
 
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn prepare_measurement(
     controller: &mut WingController<LibwingTransport>,
     slot: u8,
@@ -1531,6 +1649,7 @@ fn set_input_gain_safely(
     Ok(gain)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_balance(
     controller: &mut WingController<LibwingTransport>,
     channels: &[u8],
