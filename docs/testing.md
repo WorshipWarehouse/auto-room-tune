@@ -7,7 +7,7 @@ cd wing-autoeq
 cargo test --workspace
 ```
 
-Current result: **222 passed, 0 failed**.
+Current result: **225 passed, 0 failed**.
 
 | Area | Tests | What is covered |
 |---|---:|---|
@@ -16,8 +16,8 @@ Current result: **222 passed, 0 failed**.
 | `audio-engine` parity | 3 | 31 bands, 240 hires points, A/B/C/Z vs C++ |
 | `geq` | 11 | centres, quantisation, flatness, cascade, influence matrix, TRU, PIA 560 ten-band mapping |
 | `measurement` | 37 | calibration, quality, A/C-weighted capture levels, averaging, normalisation, sessions, power-domain spatial average with spread and one aggregate SNR warning (not per-position copies), signal-off noise-floor capture, silent/stalled floor refusal, worst-band SNR warning/block thresholds and mismatch refusal |
-| `optimizer` | 23 | error metrics, smoothing, limits, nulls, prediction, PIA active-band constraint |
-| `storage` | 19 | settings, curves, measurements, snapshots, pair profiles, atomic files, IDs, schema compatibility |
+| `optimizer` | 25 | error metrics, smoothing, full-range limits, nulls, prediction, PIA active-band constraint |
+| `storage` | 20 | settings, curves, measurements, snapshots, pair profiles, atomic files, IDs, schema compatibility |
 | `target-curves` | 8 | interpolation, CSV, validation, editing |
 | `wing-controller` | 32 | mock discovery, inventory, GEQ mapping, built-in PIA 560 read/write, PIA without an output gain, read-only gate, stale-state refusal for apply/restore, verified writes, trim writes (including the built-in PIA 560 output gain), rollback, oscillator, RTA decoding, measurement mute isolation and exact restore |
 

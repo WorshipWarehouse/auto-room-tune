@@ -106,7 +106,7 @@ fn removes_a_broad_hump_and_improves_the_error() {
 }
 
 #[test]
-fn default_per_pass_limit_is_never_exceeded() {
+fn the_default_pass_can_move_past_the_old_six_decibel_ceiling() {
     let measured = response(|f| bump(f, 1000.0, 20.0, 0.7));
     let cfg = OptimizerConfig::default();
     let p = run(&measured, &TargetCurve::flat(), &GeqState::default(), &cfg);
@@ -114,9 +114,24 @@ fn default_per_pass_limit_is_never_exceeded() {
         assert!(d.abs() <= cfg.max_change_per_pass_db + 1e-9, "delta {d}");
     }
     assert!(
-        p.needs_second_pass,
-        "a large correction should ask for another pass"
+        p.proposed.gains_db.iter().any(|g| *g < -6.0),
+        "a large hump should be cut harder than the old 6 dB ceiling: {:?}",
+        p.proposed.gains_db
     );
+}
+
+#[test]
+fn a_band_at_the_cut_limit_does_not_promise_another_pass() {
+    let measured = response(|f| bump(f, 1000.0, 20.0, 0.7));
+    let cfg = OptimizerConfig {
+        max_cut_db: -6.0,
+        max_change_per_pass_db: 6.0,
+        ..OptimizerConfig::default()
+    };
+    let p = run(&measured, &TargetCurve::flat(), &GeqState::default(), &cfg);
+    // 1 kHz is band 17 and needs more cut than the limit allows.
+    assert!((p.proposed.gains_db[17] - cfg.max_cut_db).abs() < 1e-9);
+    assert!(!p.needs_second_pass);
 }
 
 #[test]

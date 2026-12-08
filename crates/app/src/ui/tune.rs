@@ -408,20 +408,20 @@ impl AutoEqApp {
                         ui.label("Max boost");
                         ui.add(
                             egui::DragValue::new(&mut opt.max_boost_db)
-                                .range(0.0..=12.0)
+                                .range(0.0..=15.0)
                                 .suffix(" dB"),
                         );
                         ui.label("Max cut");
                         ui.add(
                             egui::DragValue::new(&mut opt.max_cut_db)
-                                .range(-12.0..=0.0)
+                                .range(-15.0..=0.0)
                                 .suffix(" dB"),
                         );
                         ui.end_row();
                         ui.label("Change / pass");
                         ui.add(
                             egui::DragValue::new(&mut opt.max_change_per_pass_db)
-                                .range(0.25..=12.0)
+                                .range(0.25..=15.0)
                                 .suffix(" dB"),
                         );
                         ui.label("Adjacent limit");
@@ -461,8 +461,9 @@ impl AutoEqApp {
                     });
                 ui.label(
                     RichText::new(
-                        "Defaults: +3 dB boost, −6 dB cut, 2 dB per pass, 1/6-octave smoothing. \
-                         Deep nulls are detected and never boosted.",
+                        "Defaults: the console's whole band range — +15 dB boost, −15 dB cut, \
+                         15 dB per pass — with 1/6-octave smoothing. The PIA 560 clamps to its \
+                         own ±12 dB. Deep nulls are detected and never boosted.",
                     )
                     .size(10.0)
                     .color(MUTED),

@@ -106,9 +106,26 @@ fn a_settings_file_at_the_old_correction_limits_is_raised_on_load() {
 
     let loaded = s.load_settings().unwrap();
 
-    assert_eq!(loaded.optimization.max_boost_db, 6.0);
-    assert_eq!(loaded.optimization.max_cut_db, -12.0);
-    assert_eq!(loaded.optimization.max_change_per_pass_db, 6.0);
+    assert_eq!(loaded.optimization.max_boost_db, 15.0);
+    assert_eq!(loaded.optimization.max_cut_db, -15.0);
+    assert_eq!(loaded.optimization.max_change_per_pass_db, 15.0);
+}
+
+#[test]
+fn the_intermediate_correction_limits_are_also_raised_on_load() {
+    let (_dir, s) = storage();
+    let mut settings = AppSettings::default();
+    // The +6 / −12 dB set that shipped before the console range was opened up.
+    settings.optimization.max_boost_db = 6.0;
+    settings.optimization.max_cut_db = -12.0;
+    settings.optimization.max_change_per_pass_db = 6.0;
+    s.save_settings(&settings).unwrap();
+
+    let loaded = s.load_settings().unwrap();
+
+    assert_eq!(loaded.optimization.max_boost_db, 15.0);
+    assert_eq!(loaded.optimization.max_cut_db, -15.0);
+    assert_eq!(loaded.optimization.max_change_per_pass_db, 15.0);
 }
 
 #[test]
@@ -137,7 +154,7 @@ fn partial_settings_file_keeps_safe_defaults() {
     let loaded = s.load_settings().unwrap();
     assert_eq!(loaded.wing_host, "10.0.0.9");
     assert_eq!(loaded.insert_point, InsertPoint::Post);
-    assert_eq!(loaded.optimization.max_cut_db, -12.0);
+    assert_eq!(loaded.optimization.max_cut_db, -15.0);
     assert!(!loaded.stereo_pair);
     assert!(loaded.left_speaker.destination.is_none());
     assert_eq!(loaded.pair_side, PairSide::Left);
