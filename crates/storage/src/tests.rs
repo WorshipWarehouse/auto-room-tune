@@ -95,6 +95,38 @@ fn settings_default_when_missing_and_round_trip() {
 }
 
 #[test]
+fn a_settings_file_at_the_old_correction_limits_is_raised_on_load() {
+    let (_dir, s) = storage();
+    let mut settings = AppSettings::default();
+    // What every install that never edited the limits still carries.
+    settings.optimization.max_boost_db = 3.0;
+    settings.optimization.max_cut_db = -6.0;
+    settings.optimization.max_change_per_pass_db = 2.0;
+    s.save_settings(&settings).unwrap();
+
+    let loaded = s.load_settings().unwrap();
+
+    assert_eq!(loaded.optimization.max_boost_db, 6.0);
+    assert_eq!(loaded.optimization.max_cut_db, -12.0);
+    assert_eq!(loaded.optimization.max_change_per_pass_db, 6.0);
+}
+
+#[test]
+fn a_customised_correction_limit_survives_the_legacy_upgrade() {
+    let (_dir, s) = storage();
+    let mut settings = AppSettings::default();
+    settings.optimization.max_boost_db = 3.0;
+    settings.optimization.max_cut_db = -8.0;
+    settings.optimization.max_change_per_pass_db = 2.0;
+    s.save_settings(&settings).unwrap();
+
+    let loaded = s.load_settings().unwrap();
+
+    assert_eq!(loaded.optimization.max_cut_db, -8.0);
+    assert_eq!(loaded.optimization.max_boost_db, 3.0);
+}
+
+#[test]
 fn partial_settings_file_keeps_safe_defaults() {
     let (_dir, s) = storage();
     fs::write(
@@ -105,7 +137,7 @@ fn partial_settings_file_keeps_safe_defaults() {
     let loaded = s.load_settings().unwrap();
     assert_eq!(loaded.wing_host, "10.0.0.9");
     assert_eq!(loaded.insert_point, InsertPoint::Post);
-    assert_eq!(loaded.optimization.max_cut_db, -6.0);
+    assert_eq!(loaded.optimization.max_cut_db, -12.0);
     assert!(!loaded.stereo_pair);
     assert!(loaded.left_speaker.destination.is_none());
     assert_eq!(loaded.pair_side, PairSide::Left);

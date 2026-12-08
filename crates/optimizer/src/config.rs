@@ -1,7 +1,8 @@
 use serde::{Deserialize, Serialize};
 
-/// Safety limits and solver settings. The defaults are intentionally
-/// conservative; the UI exposes them, and every value is validated before use.
+/// Safety limits and solver settings. The UI exposes them, and every value is
+/// validated before use. The defaults allow a pass to reach the correction the
+/// target curve asks for, but never more than these hard limits.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct OptimizerConfig {
     /// Absolute band gain limits on the console.
@@ -39,9 +40,9 @@ pub struct OptimizerConfig {
 impl Default for OptimizerConfig {
     fn default() -> Self {
         Self {
-            max_boost_db: 3.0,
-            max_cut_db: -6.0,
-            max_change_per_pass_db: 2.0,
+            max_boost_db: 6.0,
+            max_cut_db: -12.0,
+            max_change_per_pass_db: 6.0,
             max_adjacent_delta_db: 3.0,
             smoothing_octaves: 1.0 / 6.0,
             regularization: 0.02,
@@ -61,6 +62,17 @@ impl Default for OptimizerConfig {
 }
 
 impl OptimizerConfig {
+    /// The limits shipped before the app was allowed to match a target curve
+    /// that needs more than a couple of decibels. A saved settings file still
+    /// carrying them was never customised, so loading it moves to the current
+    /// defaults instead of pinning the old ceiling forever.
+    pub fn carries_legacy_defaults(&self) -> bool {
+        const EPSILON: f64 = 1e-9;
+        (self.max_boost_db - 3.0).abs() < EPSILON
+            && (self.max_cut_db + 6.0).abs() < EPSILON
+            && (self.max_change_per_pass_db - 2.0).abs() < EPSILON
+    }
+
     pub fn validate(&self) -> Result<(), String> {
         if !(self.freq_min > 20.0 && self.freq_max > self.freq_min && self.freq_max <= 20_000.0) {
             return Err("optimisation range must be inside 20 Hz – 20 kHz".into());
@@ -104,9 +116,10 @@ mod tests {
     #[test]
     fn defaults_are_the_documented_safety_values() {
         let c = OptimizerConfig::default();
-        assert_eq!(c.max_boost_db, 3.0);
-        assert_eq!(c.max_cut_db, -6.0);
-        assert_eq!(c.max_change_per_pass_db, 2.0);
+        assert_eq!(c.max_boost_db, 6.0);
+        assert_eq!(c.max_cut_db, -12.0);
+        assert_eq!(c.max_change_per_pass_db, 6.0);
+        assert!(!c.carries_legacy_defaults());
         assert!((c.smoothing_octaves - 1.0 / 6.0).abs() < 1e-12);
         assert!(c.validate().is_ok());
     }

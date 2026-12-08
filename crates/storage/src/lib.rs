@@ -444,7 +444,18 @@ impl Storage {
         if !path.exists() {
             return Ok(AppSettings::default());
         }
-        read_json(&path)
+        let mut settings: AppSettings = read_json(&path)?;
+        // An install that never touched the correction limits still has the old
+        // ±3/6 dB ceiling, which cannot match a curve that needs more. Raise it
+        // once; a customised value is left exactly as the operator chose it.
+        if settings.optimization.carries_legacy_defaults() {
+            let defaults = OptimizerConfig::default();
+            let optimization = &mut settings.optimization;
+            optimization.max_boost_db = defaults.max_boost_db;
+            optimization.max_cut_db = defaults.max_cut_db;
+            optimization.max_change_per_pass_db = defaults.max_change_per_pass_db;
+        }
+        Ok(settings)
     }
 
     pub fn save_settings(&self, settings: &AppSettings) -> Result<()> {
