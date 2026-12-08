@@ -26,6 +26,13 @@ This produces:
 - `outputs/WING AutoEQ.app`
 - `outputs/WING-AutoEQ-macOS-<arch>.zip`
 
+Any behaviour change must repackage the checked-in bundle in the same commit.
+CI compiles the sources and runs the selftest, but it cannot tell that a
+committed `outputs/WING AutoEQ.app` is stale, so a source-only push can ship an
+app that does not contain the change. Run the packaged binary's `--selftest`
+and commit the updated `Contents/MacOS/wing-autoeq` (plus `Info.plist` or
+`CodeResources` when they change).
+
 With no signing environment variables it ad-hoc signs the bundle. To sign with an
 installed Developer ID identity:
 
