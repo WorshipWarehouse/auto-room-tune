@@ -3,7 +3,7 @@
 **Wireless, automated tonal balance for Behringer WING consoles.**
 
 [![Platform: macOS 11+](https://img.shields.io/badge/platform-macOS%2011%2B-lightgrey.svg)](#requirements)
-[![Rust 1.85+](https://img.shields.io/badge/rust-1.85%2B-orange.svg)](#build-from-source)
+[![Rust 1.100.0](https://img.shields.io/badge/rust-1.100.0-orange.svg)](#build-from-source)
 [![License: GPL-3.0-only](https://img.shields.io/badge/license-GPL--3.0--only-blue.svg)](LICENSE)
 
 WING AutoEQ turns a Behringer WING and a measurement microphone into a guided
@@ -188,7 +188,8 @@ connected.
 - A measurement microphone connected to a WING input (channel 1 by default).
 - For the fallback USB measurement path only: the WING USB audio interface and
   macOS microphone permission.
-- To build: Rust 1.85+ and the Xcode command-line tools.
+- To build: Rust 1.100.0 (pinned by `rust-toolchain.toml`) and the Xcode
+  command-line tools.
 
 ## Install
 

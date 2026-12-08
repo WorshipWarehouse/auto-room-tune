@@ -1,6 +1,7 @@
 # Development status
 
-Last verified: 2026-12-08. Rust 1.98.1, macOS, workspace at `wing-autoeq/`.
+Last verified: 2026-12-08. Rust 1.100.0 (pinned by `rust-toolchain.toml`),
+macOS, workspace at `wing-autoeq/`.
 
 ## Milestones
 
@@ -66,6 +67,12 @@ levels, 240 high-resolution points and A/B/C/Z broadband levels agree to better
 than `1e-6 dB`.
 
 ## Build and test commands
+
+The toolchain is pinned by `rust-toolchain.toml` so local builds and CI compile
+with the same compiler and the same clippy lints. CI (`.github/workflows/ci.yml`,
+macOS 15 arm64) runs every gate below on each push: formatting, clippy with
+`-D warnings`, the workspace tests with all targets, `--selftest`, and a release
+build.
 
 ```bash
 cd wing-autoeq

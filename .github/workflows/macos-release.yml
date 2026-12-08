@@ -32,7 +32,7 @@ jobs:
         run: cargo fmt --all -- --check
 
       - name: Run tests
-        run: cargo test --locked --workspace
+        run: cargo test --locked --workspace --all-targets
 
       - name: Configure Developer ID signing
         id: signing
