@@ -184,8 +184,8 @@ mod tests {
     fn band_edges_are_contiguous_in_log_space() {
         let layout = BandLayout::third_octave(48_000, 16_384);
         let mut total = 0;
-        for i in 0..layout.len() {
-            total += layout.bands[i].end.saturating_sub(layout.bands[i].first);
+        for band in &layout.bands {
+            total += band.end.saturating_sub(band.first);
         }
         // No band may silently overlap another: the summed bin count is bounded
         // by the full spectrum.
