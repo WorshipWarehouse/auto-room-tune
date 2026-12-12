@@ -7,19 +7,29 @@ cd wing-autoeq
 cargo test --workspace
 ```
 
-Current result: **225 passed, 0 failed**.
+Current result: **229 passed, 0 failed** (2026-12-12, branch
+`audit/wing-autoeq-reliability`).
+
+The 2026-12-12 pass added: `the_shared_stop_button_does_not_restore_the_console_during_a_write`
+(the shared Stop must not restore the RTA/preamp while an apply is open),
+`stopping_during_preparation_still_restores_the_console` (late preparation reply
+after Stop still restores RTA, mutes, isolation and closes the write gate),
+`rollback_failure_is_reported_instead_of_a_clean_restore` (mock console rejects
+the rollback write and the receipt says `FAILED`), and
+`repeated_passes_reduce_the_error_then_stop_changing_bands` (a second pass sees
+the first pass's predicted response and moves fewer bands).
 
 | Area | Tests | What is covered |
 |---|---:|---|
-| `app` | 82 | the signal-off floor before every capture and before an automatic run's opening tone, reuse of that floor when the measurement path is unchanged, and the capture continuing after it; target isolation before the opening floor; preparation that configures the oscillator without starting it; measurement routing binding; prepared-time spatial context (including the verified console RTA configuration) consumed by each position, so the worker's normal oscillator mute cannot invalidate the average; noise-floor context keyed by console host and serial; in-process spatial workflow start → capture → partial set → remove-last → average → Review, including the Review gate on a partial set and successful generation after the average; RTA-context position rejection; RTA drift abort during a capture; a refused start preserving the open set; WING noise-floor success with the verified RTA; failed floor frame restoring the previous RTA with a recording WingService asserting the ordered restore commands; a failed preparation closing the write gate; a floor refused while a spatial set is open; center-match state transitions, trim plans and self-validating confirmation; the center match's signal-off floor, noise-removed level difference and low-SNR refusal; reference-mic gain normalization (manual and center match); apply-versus-restore completion semantics; WING USB device detection; PIA destination validation; permission-state mapping; capture-error classification; WING RTA-to-spectrum conversion; automatic-tune preparation, phase transitions, completion rules and pass bounds; using the built-in PIA 560 as either side's EQ in the left/right workflow, including the switch from an FX slot, the pair-binding rules for two built-in EQs and restoring a built-in-EQ snapshot regardless of insert point |
+| `app` | 84 | the signal-off floor before every capture and before an automatic run's opening tone, reuse of that floor when the measurement path is unchanged, and the capture continuing after it; target isolation before the opening floor; preparation that configures the oscillator without starting it; measurement routing binding; prepared-time spatial context (including the verified console RTA configuration) consumed by each position, so the worker's normal oscillator mute cannot invalidate the average; noise-floor context keyed by console host and serial; in-process spatial workflow start → capture → partial set → remove-last → average → Review, including the Review gate on a partial set and successful generation after the average; RTA-context position rejection; RTA drift abort during a capture; a refused start preserving the open set; WING noise-floor success with the verified RTA; failed floor frame restoring the previous RTA with a recording WingService asserting the ordered restore commands; a failed preparation closing the write gate; a floor refused while a spatial set is open; center-match state transitions, trim plans and self-validating confirmation; the center match's signal-off floor, noise-removed level difference and low-SNR refusal; reference-mic gain normalization (manual and center match); apply-versus-restore completion semantics; WING USB device detection; PIA destination validation; permission-state mapping; capture-error classification; WING RTA-to-spectrum conversion; automatic-tune preparation, phase transitions, completion rules and pass bounds; using the built-in PIA 560 as either side's EQ in the left/right workflow, including the switch from an FX slot, the pair-binding rules for two built-in EQs and restoring a built-in-EQ snapshot regardless of insert point |
 | `audio-engine` unit | 7 | weighting and weighted band offsets, IEC bands, FFT analyser, calibration |
 | `audio-engine` parity | 3 | 31 bands, 240 hires points, A/B/C/Z vs C++ |
 | `geq` | 11 | centres, quantisation, flatness, cascade, influence matrix, TRU, PIA 560 ten-band mapping |
 | `measurement` | 37 | calibration, quality, A/C-weighted capture levels, averaging, normalisation, sessions, power-domain spatial average with spread and one aggregate SNR warning (not per-position copies), signal-off noise-floor capture, silent/stalled floor refusal, worst-band SNR warning/block thresholds and mismatch refusal |
-| `optimizer` | 25 | error metrics, smoothing, full-range limits, nulls, prediction, PIA active-band constraint |
+| `optimizer` | 26 | error metrics, smoothing, full-range limits, nulls, prediction, PIA active-band constraint, repeated passes against the modelled GEQ response |
 | `storage` | 20 | settings, curves, measurements, snapshots, pair profiles, atomic files, IDs, schema compatibility |
 | `target-curves` | 8 | interpolation, CSV, validation, editing |
-| `wing-controller` | 32 | mock discovery, inventory, GEQ mapping, built-in PIA 560 read/write, PIA without an output gain, read-only gate, stale-state refusal for apply/restore, verified writes, trim writes (including the built-in PIA 560 output gain), rollback, oscillator, RTA decoding, measurement mute isolation and exact restore |
+| `wing-controller` | 33 | mock discovery, inventory, GEQ mapping, built-in PIA 560 read/write, PIA without an output gain, read-only gate, stale-state refusal for apply/restore, verified writes, trim writes (including the built-in PIA 560 output gain), rollback and forced rollback failure, oscillator, RTA decoding, measurement mute isolation and exact restore |
 
 The mock console is compiled under `#[cfg(test)]` or the `mock` feature, which
 only dev-dependencies enable; the release app never turns it on, so it cannot
@@ -62,10 +72,13 @@ live connectivity.
 - No physical WING was connected.
 - No real microphone or loudspeaker measurement was taken.
 - The GUI was **not** visually inspected after the tonal-balance, USB-preflight,
-  recovery-card and disconnect-warning changes. Older screenshots in
-  `docs/screenshots/` predate them and are not current validation evidence.
-  Populated result states, dialogs, scrolling, target editing, target dragging
-  and the new recovery controls remain unverified.
+  recovery-card, disconnect-warning or 2026-12-12 status-bar/plot changes. The
+  release binary launches and creates its window, but this session could not
+  capture its contents (the screenshot tool returned the foreground app
+  instead). Older screenshots in `docs/screenshots/` predate these changes and
+  are not current validation evidence. Populated result states, dialogs,
+  scrolling, target editing, target dragging, the new line styles and the new
+  recovery controls remain unverified.
 - Target-point dragging was compiled but not exercised.
 - No Developer ID-signed or notarised `.app` has been produced or verified. The
   release workflow and packaging script exist, but the signing secrets are not
@@ -174,6 +187,13 @@ trusting AutoEQ output.
   apply is refused before any write.
 - [ ] Force a verification failure (for example, change a band from the console
   during the write) and confirm rollback.
+- [ ] Force a rollback failure (for example, unplug the console after the first
+  band is written) and confirm the receipt says the restore failed instead of
+  claiming a clean rollback.
+- [ ] Start an apply, then kill the app before it finishes. Relaunch and confirm
+  the Start page offers the unfinished write as a recovery snapshot, that a new
+  apply is refused until the journal is settled, and that recovery never writes
+  on its own.
 - [ ] Undo the apply; confirm the original values return and verify.
 - [ ] Restore an older snapshot through the verified path.
 - [ ] Change the console after preparing a restore; confirm it is refused.
@@ -196,6 +216,9 @@ trusting AutoEQ output.
 - [ ] Confirm early stop when the response is within 1 dB RMS or stops improving.
 - [ ] Confirm the RTA source/decay and oscillator mute are restored on success,
   on Stop, on a write failure and on a lost connection.
+- [ ] During the Apply phase, switch to another page and press the shared
+  status-bar Stop. Confirm the test noise stops at once but the RTA, preamp and
+  channel mutes stay until the verified write event, then restore.
 - [ ] Confirm the macOS notification arrives while the operator is at the
   console; there is no console-side dead-man switch yet, so do not leave the
   write unattended.
@@ -246,3 +269,30 @@ trusting AutoEQ output.
   silently discarded.
 - [ ] Restore the pre-trim snapshot; confirm both bands and output trim return to
   their original values.
+
+## Short bench checklist (one unused output)
+
+Use this when a full acceptance pass is not possible. Each item maps to a
+detailed step above; record the console and app values side by side.
+
+1. **RTA mapping and scaling.** Feed pink noise through one unused bus. Compare
+   the console RTA with the app at 63 Hz, 250 Hz, 1 kHz, 4 kHz and 16 kHz.
+   Confirm the same band is the loudest on both, and that a known 6 dB level
+   change moves both by 6 dB. Note any constant offset before trusting SNR.
+2. **Real-mic repeatability.** Measure the same seat three times without moving
+   the mic. Band levels should repeat within the quality-check stability limit;
+   a moving low end usually means room noise or a draught, not a mic fault.
+3. **EQ readback.** Write one band (+6 dB at 1 kHz) from the app and confirm the
+   console shows the same value, the app's receipt names it, and Undo restores
+   it. Repeat with a center-match trim if that workflow is used.
+4. **Acoustic before/after.** Measure, apply a small correction, measure again
+   from the same seat. Compare the app's measured RMS improvement with the
+   plotted prediction; a large gap means the GEQ model needs the hardware fit in
+   `geq-model.md`.
+5. **Interrupted-run recovery.** Kill the app during an apply, relaunch, and
+   confirm the Start page offers the unfinished write as a recovery snapshot and
+   refuses a new write until it is settled. Then repeat with the network cable
+   pulled and with Stop pressed during Apply.
+
+Do not present any of this as validated until the console-side safeguard for
+unattended operation exists.

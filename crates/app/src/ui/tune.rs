@@ -152,15 +152,18 @@ impl AutoEqApp {
                     .collect()
             })
             .unwrap_or_default();
+        // Solid = measured. Dashed = goal. Dotted = model prediction. The
+        // line style carries the same meaning as the colour, so the three
+        // curves stay distinguishable without relying on colour alone.
         let mut series = vec![
             plot::Series::line(&measured, MEASURED_COLOR, "measured"),
-            plot::Series::line(&target_points, TARGET_COLOR, "goal"),
+            plot::Series::dashed(&target_points, TARGET_COLOR, "goal"),
         ];
         if !prediction.is_empty() {
-            series.push(plot::Series::line(
+            series.push(plot::Series::dotted(
                 &prediction,
                 PREDICTED_COLOR,
-                "predicted",
+                "predicted (model)",
             ));
         }
         plot::response_plot(

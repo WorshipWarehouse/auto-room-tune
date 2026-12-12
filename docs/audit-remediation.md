@@ -10,6 +10,11 @@ is not the same as hardware-verified.** Statuses use the audit's model:
 Baseline: `7e39a9e` (`Make speaker solo optional and accept PIA EQs without output
 gain`). The repository was clean at the start of this pass.
 
+Re-audited 2026-12-12 at `5132b4f` (`Let a correction use the GEQ's whole band
+range`), clean tree. That pass re-ran every gate (`fmt`, strict Clippy, 229
+workspace tests, `--selftest`, release build, macOS packaging) and changed the
+rows marked *2026-12-12* below.
+
 ## What this build is
 
 A **magnitude-response tonal-balance assistant** for the Behringer WING. It
@@ -27,11 +32,11 @@ average, and the README/UI do not claim room correction or system alignment.
 | P0-2 | No console-side dead-man / validated watchdog | **NOT STARTED / BLOCKED** | A software journal and Stop guard exist, but a console-side lease or validated external watchdog requires hardware/protocol work. Unattended operation is not claimed. |
 | P0-3 | Per-pass limit defect | **TESTED** | `optimizer::limits` intersects the absolute range with the per-pass window. The apply gate now derives movement from current/proposed (never from a separately supplied delta), allows an inherited out-of-range band to move toward the range by one pass, and rejects an unquantized gain or a newly worse adjacency. Tests: `band_outside_the_absolute_range_moves_only_one_pass`, `out_of_range_band_can_move_toward_the_limit_through_the_gate`, `constraints_satisfied_rejects_a_delta_that_disagrees_with_the_states`, `constraints_satisfied_rejects_unquantized_gain`. |
 | P0-4 | WING path ignored calibration and clipping | **IMPLEMENTED / TESTED (software)** | `rta_spectrum_frame` applies `MicCalibration` on the native 120-band grid before interpolation and records the calibration name. Full-scale input is marked clipped. The clipping ceiling is provisional until G1 confirms the meter scale. Tests: `wing_rta_frame_applies_mic_calibration_on_the_native_grid`, `wing_rta_frame_marks_a_full_scale_input_as_clipped`. |
-| P1-1 | No durable transaction journal / crash recovery | **IMPLEMENTED / TESTED (core)** | `PendingApply` is fsynced before every apply/restore. A new write is refused while an unresolved journal exists, so a retry cannot overwrite the only before-state. On startup it becomes a History recovery snapshot and a persistent Start-page warning; recovery never writes automatically. Tests: `pending_apply_round_trips_and_clears`, `pending_journal_becomes_a_reviewed_recovery_snapshot`. A failed in-session apply surfaces the journal in the Start recovery card, which can save the reviewed snapshot and clear the journal without restarting. The snapshot note includes the journal id, so retrying a failed clear does not duplicate it; a clear failure stays visible. The journal covers GEQ apply/restore, not the trim or pan/main-balance writes; those remain separate gated operations and are a documented gap. End-to-end process-kill test still required. |
-| P1-2 | Stop during Apply claimed safety while writes continued | **IMPLEMENTED** | Stop during Apply mutes the oscillator immediately but keeps the RTA/preamp and the transaction open until the verified write event. The run is marked cancelled only after verification. Needs a fault-injection test with a delayed mock console. |
+| P1-1 | No durable transaction journal / crash recovery | **IMPLEMENTED / TESTED (core; trim added 2026-12-12)** | `PendingApply` is fsynced before every apply/restore. A new write is refused while an unresolved journal exists, so a retry cannot overwrite the only before-state. On startup it becomes a History recovery snapshot and a persistent Start-page warning; recovery never writes automatically. Tests: `pending_apply_round_trips_and_clears`, `pending_journal_becomes_a_reviewed_recovery_snapshot`. A failed in-session apply surfaces the journal in the Start recovery card, which can save the reviewed snapshot and clear the journal without restarting. The snapshot note includes the journal id, so retrying a failed clear does not duplicate it; a clear failure stays visible. **The journal now also covers the stereo center-match output-trim write**, because a trim is part of the GEQ state the recovery snapshot stores; it is cleared on the verified trim event and kept visible on failure. It still does not cover the temporary pans (restored by the worker as part of the sweep) or the Main 1 balance write, which is gated and read back but has no stored before-state; its confirmation dialog now shows the current value and says the app cannot undo it. End-to-end process-kill test still required. |
+| P1-2 | Stop during Apply claimed safety while writes continued | **FIXED / TESTED (2026-12-12)** | Stop during Apply mutes the oscillator immediately but keeps the RTA/preamp and the transaction open until the verified write event. The run is marked cancelled only after verification. The shared status-bar **Stop** used to call the auto stop and then *fall through* to the manual cleanup, restoring the RTA and preamp while an apply was still open; it now returns immediately and lets the run own its cleanup. Test `the_shared_stop_button_does_not_restore_the_console_during_a_write` asserts only the oscillator mute is sent while the write is unconfirmed. Still needs a delayed-response fault-injection test at the worker level. |
 | P1-3 | Fixed 30 s Apply timeout could report failure while writes continued | **IMPLEMENTED / PARTIAL** | Automatic and manual applies now use a 90 s response window, report “outcome unknown”, keep the journal, and do not restore/declare success while the worker may be writing. There is still no per-band progress channel, so this is a truthful timeout, not progress-based cancellation. |
-| P1-4 | Verification failure could leave the applied correction live | **PARTIAL** | The controller already rolls back written bands and trim and reports rollback failure; the app now keeps a journal and a recovery snapshot if the outcome is unknown. A forced rollback-failure test and an app-level automatic restore are still missing. |
-| P1-5 | Oscillator mode/frequency not restored | **IMPLEMENTED / PARTIAL TEST** | `PrepareAuto` captures the full `OscillatorState`; the normal exit path and the cancelled-prepare path restore mode, frequency and level, then mute. Unit test: `accepted_preparation_enters_gain_setup`. A mock-console test of the cancelled path is still missing. |
+| P1-4 | Verification failure could leave the applied correction live | **PARTIAL (rollback-failure drill added 2026-12-12)** | The controller rolls back written bands and trim and reports rollback failure; the app keeps a journal and a recovery snapshot if the outcome is unknown. The mock console can now reject writes to a chosen node (`fail_writes_for`), and `rollback_failure_is_reported_instead_of_a_clean_restore` proves the receipt says `FAILED` instead of claiming a clean restore. An app-level automatic restore and a real console drill are still missing. |
+| P1-5 | Oscillator mode/frequency not restored | **IMPLEMENTED / TESTED (2026-12-12)** | `PrepareAuto` captures the full `OscillatorState`; the normal exit path and the cancelled-prepare path restore mode, frequency and level, then mute. App tests: `an_automatic_run_captures_the_noise_floor_before_the_test_tone` and `stopping_during_preparation_still_restores_the_console`, which drives Stop in the Preparing phase and then delivers the late preparation reply, asserting `RestoreRta`, `RestoreIsolation`, `StopOscillator` and the closed write gate. |
 | P1-6 | Measurement confidence insufficient | **PARTIAL** | Added calibration provenance, clipping, source-specific phantom/USB preflight, native-grid calibration, actual inter-frame timing, existing stability/level/loopback checks, and a multi-position spatial workflow. A spatial set accepts 2–32 positions, rejects any unusable position, saves each position individually, requires a matching GEQ/destination/insert binding, and combines accepted positions in the power domain only when the operator finishes. The set also records the console RTA configuration the worker wrote and verified, so a position whose source, tap, detector, auto-gain or decay changed is refused. An optional two-second signal-off floor, captured through the same input, preamp, calibration and RTA path before the set, adds worst-band and median SNR to each measurement and the average; low SNR warns and very low SNR blocks. `QualityReport` records `position_count`, RMS `spatial_spread_db`, floor level and SNR values; a partial set never marks the measurement usable. An app-level in-process test covers start → capture → partial set → remove-last → average → Review, and another covers RTA-context rejection. Still missing: run-to-run repeatability outside the spatial set and a calibrated confidence score. Do not claim coherence. |
 | P1-7 | Product claimed room correction/system alignment | **FIXED (claims)** | README/UI say tonal balance and magnitude response; a “What this measures — and what it does not” section names the missing phase/IR/coherence/alignment capabilities. The stale screenshot and “leave the room” claims were removed, not merely relabelled. Remaining “room” words describe the physical space, not a correction promise. |
 | P1-8 | `app` god-crate; workflow not headless | **NOT STARTED** | No extraction yet. The auto state machine remains in `auto_tune.rs` and the app layer. |
@@ -60,15 +65,17 @@ average, and the README/UI do not claim room correction or system alignment.
 | P2-28 | A noise floor could be captured between spatial positions, silently giving the earlier positions no SNR | **TESTED** | `begin_noise_floor` refuses while a spatial set is open, the Measure button is disabled, and the hint says to finish or discard the set first. Test `a_noise_floor_is_refused_while_a_spatial_set_is_open`. |
 | P2-29 | “Per-band SNR” overstated what is stored and shown | **FIXED** | Only worst-band and median SNR (plus the worst frequency) are stored and displayed; UI, README and the remediation matrix now say so. The per-band curve remains internal to the SNR calculation. |
 | P2-13 | Measurement averaging assumed 20 fps | **FIXED** | Accepted WING frames now supply the actual inter-frame interval, clamped to 1 ms–1 s, instead of a fixed 50 ms. |
-| P2-18 | “SAFE WRITES” status was not tied to the real write gate | **NOT STARTED** | Still a UI approximation. |
+| P2-18 | “SAFE WRITES” status was not tied to the real write gate | **FIXED (2026-12-12)** | The unsupported status chip is gone. The shared status bar now shows the selected destination and EQ, the live/idle RTA state next to the measured mic level, and a Stop button for a running automatic tune, so the visible state is one the app can actually prove. |
 | P2-21 | Phantom/input identity not verified | **MITIGATED (source-specific confirmation)** | The verified property map has no phantom node, so the wireless path requires “Phantom power is on and CHn is the reference microphone”, and the USB path has its own device/channel confirmation. Changing source, device or channel clears the relevant flag. Hardware read remains the stronger fix. |
 | P2-17 | Withdrawn: “center match” called alignment | **WITHDRAWN** | README and UI use center match. |
 
 ## Known residual gaps (not closed by this pass)
 
 - No single-instance lock; two app processes can still race the journal.
-- The journal covers GEQ apply/restore only; trim, pan and main-balance writes
-  are gated and verified but not part of the same durable record.
+- The journal covers GEQ apply/restore and the stereo center-match trim. The
+  temporary pans are restored by the worker but not journaled, and the Main 1
+  balance write is gated and read back with no stored before-state; its dialog
+  shows the current value and says so.
 - Automatic runs use one correlated `RestoreAutoState` transaction for the
   preamp, oscillator and RTA, with a 10 s acknowledgement deadline. A late ack
   is ignored, and a new run is blocked until cleanup is acknowledged or the
@@ -102,19 +109,26 @@ average, and the README/UI do not claim room correction or system alignment.
 
 ## Verification evidence
 
-Verified working tree: uncommitted multi-position/RTA-context/noise-floor/probe/
-icon changes on top of `d6ca4c4` (2026-12-08). The earlier remediation evidence was
-`66c6ff5` (2026-12-07).
+Verified working tree: branch `audit/wing-autoeq-reliability`, based on
+`5132b4f` (2026-12-12). Earlier evidence was uncommitted changes on top of
+`d6ca4c4` (2026-12-08) and `66c6ff5` (2026-12-07).
 
 ```text
 cargo fmt --all -- --check                         clean
-cargo clippy --workspace --all-targets -- -D warnings
-                                                   clean
-cargo test --workspace                             187 passed, 0 failed
+cargo clippy --locked --workspace --all-targets -- -D warnings
+                                                   exit 0
+cargo test --locked --workspace --all-targets      229 passed, 0 failed
 cargo run -p wing-autoeq -- --selftest             PASS (1.47 dB)
-cargo build --workspace --release                  success
+cargo build --locked --workspace --release         exit 0
 scripts/package_macos.sh                           success (ad-hoc)
 ```
+
+The macOS bundle was rebuilt and `codesign --verify --deep --strict` passed. The
+release binary was launched once: the process stayed up and one 1440×781 window
+was present. **Its contents were not captured or visually reviewed** — the
+screenshot tools available in this session could not read the window while
+another app owned the display. Treat every UI statement below as unverified
+until someone runs the packaged app.
 
 The packaged `outputs/WING AutoEQ.app` is rebuilt from the same source with the
 new app icon, RTA-context and noise-floor changes, and relaunched; its usage

@@ -219,6 +219,29 @@ impl AutoEqApp {
                     self.stop_measurement();
                 }
             }
+            // The same rule applies to an automatic run: the operator can be on
+            // any page when the console starts changing, so Stop stays here.
+            if self.auto_active() && !matches!(self.tab, Tab::Measure | Tab::Start | Tab::Tune) {
+                let stop = egui::Button::new(RichText::new("Stop tune").strong().color(BG))
+                    .fill(DANGER)
+                    .stroke(Stroke::new(1.0, DANGER))
+                    .corner_radius(RADIUS_CONTROL)
+                    .min_size(Vec2::new(0.0, 24.0));
+                if ui.add(stop).clicked() {
+                    self.stop_auto_tune();
+                }
+            }
+            // The destination is the answer to "which output is this about?".
+            // It stays visible on every page so a volunteer who jumps to
+            // History mid-run never loses track of the speaker being tuned.
+            if let (Some(destination), Some(slot)) = (self.destination, self.geq_slot) {
+                ui.separator();
+                ui.label(
+                    RichText::new(format!("{destination} · {}", eq_target_label(slot)))
+                        .size(11.0)
+                        .color(MUTED),
+                );
+            }
             let toast = self.toast.clone();
             if let Some((message, is_error)) = &toast {
                 ui.separator();
@@ -240,6 +263,15 @@ impl AutoEqApp {
                                 .color(MUTED),
                         );
                     }
+                    // Signal quality in one word, next to the level that
+                    // justifies it: an operator can see at a glance whether a
+                    // measurement would be accepted.
+                    let live = self.rta_live();
+                    ui.label(
+                        RichText::new(if live { "signal good" } else { "no signal" })
+                            .size(10.5)
+                            .color(if live { OK } else { WARN }),
+                    );
                 } else if let Some(level) = self.frame.as_ref() {
                     ui.label(
                         RichText::new(format!(

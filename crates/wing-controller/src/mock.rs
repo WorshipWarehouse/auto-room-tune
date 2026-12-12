@@ -26,6 +26,9 @@ pub struct MockTransport {
     /// write of this id. Reads before the write are unaffected.
     fail_after_write: Option<i32>,
     pending_readback_failure: Option<i32>,
+    /// Refuse every write to this id. Used to force a rollback failure after an
+    /// earlier band was already written.
+    fail_writes_for: Option<i32>,
     scanned: Vec<DiscoveredConsole>,
 }
 
@@ -48,6 +51,7 @@ impl MockTransport {
             input_gain_step_db: None,
             fail_after_write: None,
             pending_readback_failure: None,
+            fail_writes_for: None,
             scanned: Vec::new(),
         }
     }
@@ -346,6 +350,17 @@ impl MockTransport {
     pub fn fail_readback_after_write(&mut self, id: i32) {
         self.fail_after_write = Some(id);
     }
+
+    /// Reject every write to `id`, so the rollback after a failed read-back
+    /// cannot restore that value. Emulates a console that drops the node
+    /// between the write and the recovery attempt.
+    pub fn fail_writes_for(&mut self, id: i32) {
+        self.fail_writes_for = Some(id);
+    }
+
+    fn write_refused(&self, id: i32) -> bool {
+        self.fail_writes_for == Some(id)
+    }
 }
 
 impl WingTransport for MockTransport {
@@ -399,6 +414,9 @@ impl WingTransport for MockTransport {
     }
 
     fn write_float(&mut self, id: i32, value: f64) -> Result<(), WingError> {
+        if self.write_refused(id) {
+            return Err(WingError::Timeout);
+        }
         self.writes.push((id, NodeValue::Float(value)));
         let stored = self.console_value(id, value);
         self.values.insert(id, NodeValue::Float(stored));
@@ -410,12 +428,18 @@ impl WingTransport for MockTransport {
     }
 
     fn write_string(&mut self, id: i32, value: &str) -> Result<(), WingError> {
+        if self.write_refused(id) {
+            return Err(WingError::Timeout);
+        }
         self.writes.push((id, NodeValue::Text(value.to_string())));
         self.values.insert(id, NodeValue::Text(value.to_string()));
         Ok(())
     }
 
     fn write_int(&mut self, id: i32, value: i32) -> Result<(), WingError> {
+        if self.write_refused(id) {
+            return Err(WingError::Timeout);
+        }
         self.writes.push((id, NodeValue::Integer(value)));
         self.values.insert(id, NodeValue::Integer(value));
         Ok(())

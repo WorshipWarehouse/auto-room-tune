@@ -3115,6 +3115,24 @@ impl AutoEqApp {
             WingEvent::GeqTrimApplied { side, result } => {
                 let plan = self.center_match.pending_trim.take();
                 self.wing.send(WingCommand::EnableWrites(false));
+                // The journal exists only for the duration of this write, so
+                // settle it on both endings. A failed trim keeps it visible in
+                // the Start recovery card instead of disappearing.
+                let mut journal_clear_error = None;
+                if let Some(storage) = &self.storage {
+                    if result.is_ok() {
+                        if let Err(e) = storage.clear_pending_apply() {
+                            journal_clear_error = Some(format!(
+                                "The trim write succeeded, but the transaction journal could not \
+                                 be cleared: {e}. Do not start another write; restart to create a \
+                                 reviewed recovery snapshot."
+                            ));
+                        }
+                    }
+                }
+                if result.is_err() {
+                    self.refresh_pending_recovery();
+                }
                 match result {
                     Ok(state) => {
                         let Some(plan) = plan.filter(|plan| plan.side == side) else {
@@ -3151,12 +3169,17 @@ impl AutoEqApp {
                         // console change; the pre-trim snapshot is the undo point.
                         self.last_receipt = None;
                         self.center_match.trim_applied(plan.clone());
-                        self.ok(format!(
-                            "{} trim written at {:+.2} dB. Run the confirmation sweep to check \
-                             level and response.",
-                            side.label(),
-                            plan.new_trim_db
-                        ));
+                        match journal_clear_error {
+                            // Never hide an unresolved journal behind a success
+                            // message: it blocks every later write.
+                            Some(e) => self.error(e),
+                            None => self.ok(format!(
+                                "{} trim written at {:+.2} dB. Run the confirmation sweep to \
+                                 check level and response.",
+                                side.label(),
+                                plan.new_trim_db
+                            )),
+                        }
                     }
                     Err(e) => {
                         self.center_match.trim_failed();
@@ -3697,6 +3720,22 @@ impl AutoEqApp {
         ) {
             return;
         }
+        // A trim is a console write like any other. Journal it before it is
+        // sent so a crash or a lost process leaves the pre-trim bands and trim
+        // recoverable, exactly like a full correction.
+        let mut proposed = plan.expected_geq.clone();
+        proposed.trim_db = plan.new_trim_db;
+        if !self.record_pending_write(
+            plan.slot,
+            &plan.expected_geq,
+            &proposed,
+            plan.destination,
+            plan.point,
+            &note,
+        ) {
+            return;
+        }
+
         self.center_match
             .queue_trim(self.balance_result.clone(), plan.clone());
         self.ensure_writes();
@@ -4054,7 +4093,12 @@ impl AutoEqApp {
             .map(|r| r.phase.running())
             .unwrap_or(false)
         {
+            // The automatic run owns its cleanup, including the deferred case
+            // where a GEQ write is still in flight. Falling through here would
+            // restore the RTA and preamp while bands are still being written,
+            // which is exactly the false-safety Stop this app must not offer.
             self.stop_auto_tune();
+            return;
         }
         if self.noise_floor_capturing() {
             self.measure_state = MeasureState::Idle;
@@ -6563,6 +6607,133 @@ mod tests {
         assert!(
             matches!(sent[gain_at + 1], WingCommand::EnableWrites(false)),
             "the gain step closes the write gate again"
+        );
+    }
+
+    #[test]
+    fn the_shared_stop_button_does_not_restore_the_console_during_a_write() {
+        let (wing, commands) = WingService::recording();
+        let mut app = test_app_with_wing(wing);
+        app.settings.measurement_source = MeasurementSource::WingNetwork;
+        app.rta_frame = Some(rta_band_frame(1));
+        app.rta_last_seen = Some(Instant::now());
+        app.begin_auto_tune();
+        if let Some(run) = app.auto_run.as_mut() {
+            run.phase = auto_tune::AutoPhase::Apply;
+            run.rta_original = Some(measurement_rta());
+            run.gain_before = Some(-10.0);
+        }
+        app.awaiting_apply = true;
+        let _: Vec<_> = commands.try_iter().collect();
+
+        // Stop on the shared status bar while the worker is writing. The test
+        // noise may stop at once, but the RTA, preamp and channel mutes must
+        // stay in place until the verified write event arrives.
+        app.stop_measurement();
+        assert_eq!(
+            app.auto_run.as_ref().map(|run| run.phase),
+            Some(auto_tune::AutoPhase::Apply),
+            "the run stays open while the write is unconfirmed"
+        );
+        let sent: Vec<_> = commands.try_iter().collect();
+        assert!(
+            sent.iter()
+                .any(|command| matches!(command, WingCommand::StopOscillator(_))),
+            "the test noise is muted immediately"
+        );
+        assert!(
+            !sent
+                .iter()
+                .any(|command| matches!(command, WingCommand::RestoreRta(_))),
+            "the RTA must stay pointed at the mic until the write verifies"
+        );
+        assert!(
+            !sent
+                .iter()
+                .any(|command| matches!(command, WingCommand::RestoreAutoState { .. })),
+            "the preamp restore must wait for the verified write"
+        );
+        assert!(
+            !sent
+                .iter()
+                .any(|command| matches!(command, WingCommand::RestoreIsolation)),
+            "channel mutes must stay in place while the write is open"
+        );
+        assert!(
+            !sent
+                .iter()
+                .any(|command| matches!(command, WingCommand::SetInputGain { .. })),
+            "the preamp must not move during an open write"
+        );
+    }
+
+    #[test]
+    fn stopping_during_preparation_still_restores_the_console() {
+        let (wing, commands) = WingService::recording();
+        let mut app = test_app_with_wing(wing);
+        app.settings.measurement_source = MeasurementSource::WingNetwork;
+        app.rta_frame = Some(rta_band_frame(1));
+        app.rta_last_seen = Some(Instant::now());
+        app.begin_auto_tune();
+        let run_id = app.auto_run.as_ref().expect("automatic run").id;
+        assert_eq!(
+            app.auto_run.as_ref().map(|run| run.phase),
+            Some(auto_tune::AutoPhase::Preparing)
+        );
+
+        // Stop arrives while the worker is still pointing the RTA, isolating
+        // the console and configuring the oscillator. Nothing has been
+        // measured, so the run is cancelled at once.
+        app.stop_auto_tune();
+        assert!(!app.auto_run.as_ref().expect("run").phase.running());
+        assert!(!app.measure_state.active());
+
+        // The late preparation reply must undo what the worker changed, not
+        // attach it to a cancelled run.
+        app.on_wing_event(WingEvent::AutoPrepared {
+            run_id,
+            result: Ok((
+                RtaConfig {
+                    source: 7,
+                    tap: "IN".into(),
+                    detector: "SLOW".into(),
+                    auto_gain: 1,
+                    decay: "FAST".into(),
+                },
+                measurement_rta(),
+                -10.0,
+                OscillatorState {
+                    index: 1,
+                    mode: "PINK".into(),
+                    frequency_hz: 1_000.0,
+                    level_db: -20.0,
+                    muted: true,
+                    channel_mode: "MAIN".into(),
+                },
+            )),
+        });
+
+        assert!(!app.measure_state.active());
+        let sent: Vec<_> = commands.try_iter().collect();
+        assert!(
+            sent.iter()
+                .any(|command| matches!(command, WingCommand::RestoreRta(_))),
+            "the console RTA is restored after a cancelled preparation"
+        );
+        assert!(
+            sent.iter()
+                .any(|command| matches!(command, WingCommand::RestoreIsolation)),
+            "the channels muted for the cancelled run are restored"
+        );
+        assert!(
+            sent.iter()
+                .any(|command| matches!(command, WingCommand::StopOscillator(_))),
+            "the test noise is muted"
+        );
+        assert!(
+            sent.iter()
+                .any(|command| matches!(command, WingCommand::EnableWrites(false))),
+            "the write gate is closed"
         );
     }
 

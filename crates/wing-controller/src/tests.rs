@@ -501,6 +501,38 @@ fn failed_readback_rolls_back_earlier_bands() {
 }
 
 #[test]
+fn rollback_failure_is_reported_instead_of_a_clean_restore() {
+    let mut c = controller();
+    c.set_writes_enabled(true);
+    let bad = c.transport_mut().band_id(1, 7);
+    // The console rejects the band's read-back and then refuses the rollback
+    // write to the same node. The operator must be told the console is not
+    // restored, not given a generic failure.
+    c.transport_mut().fail_readback_after_write(bad);
+    c.transport_mut().fail_writes_for(bad);
+    let err = c
+        .write_geq_verified(
+            1,
+            &proposal(&[(0, 1.0), (7, 1.0)]),
+            Destination::new(StripKind::Channel, 1),
+            InsertPoint::Post,
+        )
+        .unwrap_err();
+    match err {
+        WingError::WriteFailed { rollback, .. } => {
+            assert!(rollback.contains("FAILED"), "{rollback}");
+            assert!(
+                rollback.contains("could not restore"),
+                "the failure is described, not reported as a clean restore: {rollback}"
+            );
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+    // Bands that could still be restored were restored.
+    assert_eq!(c.read_geq(1).unwrap().gains_db[0], 0.0);
+}
+
+#[test]
 fn a_geq_model_without_band_nodes_is_refused() {
     let mut c = controller();
     c.set_writes_enabled(true);
