@@ -7,7 +7,7 @@ cd wing-autoeq
 cargo test --workspace
 ```
 
-Current result: **229 passed, 0 failed** (2026-12-12, branch
+Current result: **233 passed, 0 failed** (2026-12-12, branch
 `audit/wing-autoeq-reliability`).
 
 The 2026-12-12 pass added: `the_shared_stop_button_does_not_restore_the_console_during_a_write`
@@ -18,10 +18,21 @@ after Stop still restores RTA, mutes, isolation and closes the write gate),
 the rollback write and the receipt says `FAILED`), and
 `repeated_passes_reduce_the_error_then_stop_changing_bands` (a second pass sees
 the first pass's predicted response and moves fewer bands).
+`restart_with_a_pending_journal_saves_one_snapshot_and_writes_nothing` (a
+fresh app over a storage root with an unresolved journal saves exactly one
+recovery snapshot, clears the journal, sends no console command, and does not
+duplicate the snapshot on a second restart);
+`an_apply_with_no_reply_is_reported_as_unknown_and_stays_open` (the 90-second
+manual-apply watchdog reports the unknown outcome and keeps the transaction
+open); `a_delayed_write_reply_is_reported_and_the_band_is_restored` (mock
+console stores the value but misses the transport window, and the write rolls
+back); `a_disconnect_during_the_apply_is_reported_as_not_restored` (the link
+drops after one band; read-back and rollback fail and the error says the
+console is not restored).
 
 | Area | Tests | What is covered |
 |---|---:|---|
-| `app` | 84 | the signal-off floor before every capture and before an automatic run's opening tone, reuse of that floor when the measurement path is unchanged, and the capture continuing after it; target isolation before the opening floor; preparation that configures the oscillator without starting it; measurement routing binding; prepared-time spatial context (including the verified console RTA configuration) consumed by each position, so the worker's normal oscillator mute cannot invalidate the average; noise-floor context keyed by console host and serial; in-process spatial workflow start → capture → partial set → remove-last → average → Review, including the Review gate on a partial set and successful generation after the average; RTA-context position rejection; RTA drift abort during a capture; a refused start preserving the open set; WING noise-floor success with the verified RTA; failed floor frame restoring the previous RTA with a recording WingService asserting the ordered restore commands; a failed preparation closing the write gate; a floor refused while a spatial set is open; center-match state transitions, trim plans and self-validating confirmation; the center match's signal-off floor, noise-removed level difference and low-SNR refusal; reference-mic gain normalization (manual and center match); apply-versus-restore completion semantics; WING USB device detection; PIA destination validation; permission-state mapping; capture-error classification; WING RTA-to-spectrum conversion; automatic-tune preparation, phase transitions, completion rules and pass bounds; using the built-in PIA 560 as either side's EQ in the left/right workflow, including the switch from an FX slot, the pair-binding rules for two built-in EQs and restoring a built-in-EQ snapshot regardless of insert point |
+| `app` | 86 | the signal-off floor before every capture and before an automatic run's opening tone, reuse of that floor when the measurement path is unchanged, and the capture continuing after it; target isolation before the opening floor; preparation that configures the oscillator without starting it; measurement routing binding; prepared-time spatial context (including the verified console RTA configuration) consumed by each position, so the worker's normal oscillator mute cannot invalidate the average; noise-floor context keyed by console host and serial; in-process spatial workflow start → capture → partial set → remove-last → average → Review, including the Review gate on a partial set and successful generation after the average; RTA-context position rejection; RTA drift abort during a capture; a refused start preserving the open set; WING noise-floor success with the verified RTA; failed floor frame restoring the previous RTA with a recording WingService asserting the ordered restore commands; a failed preparation closing the write gate; a floor refused while a spatial set is open; center-match state transitions, trim plans and self-validating confirmation; the center match's signal-off floor, noise-removed level difference and low-SNR refusal; reference-mic gain normalization (manual and center match); apply-versus-restore completion semantics; WING USB device detection; PIA destination validation; permission-state mapping; capture-error classification; WING RTA-to-spectrum conversion; automatic-tune preparation, phase transitions, completion rules and pass bounds; using the built-in PIA 560 as either side's EQ in the left/right workflow, including the switch from an FX slot, the pair-binding rules for two built-in EQs and restoring a built-in-EQ snapshot regardless of insert point |
 | `audio-engine` unit | 7 | weighting and weighted band offsets, IEC bands, FFT analyser, calibration |
 | `audio-engine` parity | 3 | 31 bands, 240 hires points, A/B/C/Z vs C++ |
 | `geq` | 11 | centres, quantisation, flatness, cascade, influence matrix, TRU, PIA 560 ten-band mapping |
@@ -29,7 +40,7 @@ the first pass's predicted response and moves fewer bands).
 | `optimizer` | 26 | error metrics, smoothing, full-range limits, nulls, prediction, PIA active-band constraint, repeated passes against the modelled GEQ response |
 | `storage` | 20 | settings, curves, measurements, snapshots, pair profiles, atomic files, IDs, schema compatibility |
 | `target-curves` | 8 | interpolation, CSV, validation, editing |
-| `wing-controller` | 33 | mock discovery, inventory, GEQ mapping, built-in PIA 560 read/write, PIA without an output gain, read-only gate, stale-state refusal for apply/restore, verified writes, trim writes (including the built-in PIA 560 output gain), rollback and forced rollback failure, oscillator, RTA decoding, measurement mute isolation and exact restore |
+| `wing-controller` | 35 | mock discovery, inventory, GEQ mapping, built-in PIA 560 read/write, PIA without an output gain, read-only gate, stale-state refusal for apply/restore, verified writes, trim writes (including the built-in PIA 560 output gain), rollback and forced rollback failure, a delayed write reply, a disconnect during the apply, oscillator, RTA decoding, measurement mute isolation and exact restore |
 
 The mock console is compiled under `#[cfg(test)]` or the `mock` feature, which
 only dev-dependencies enable; the release app never turns it on, so it cannot
@@ -71,14 +82,16 @@ live connectivity.
 
 - No physical WING was connected.
 - No real microphone or loudspeaker measurement was taken.
-- The GUI was **not** visually inspected after the tonal-balance, USB-preflight,
-  recovery-card, disconnect-warning or 2026-12-12 status-bar/plot changes. The
-  release binary launches and creates its window, but this session could not
-  capture its contents (the screenshot tool returned the foreground app
-  instead). Older screenshots in `docs/screenshots/` predate these changes and
-  are not current validation evidence. Populated result states, dialogs,
-  scrolling, target editing, target dragging, the new line styles and the new
-  recovery controls remain unverified.
+- The packaged app was visually inspected on 2026-12-12 (build from commit
+  `9753977`) with **no console connected**. Start, Connect, Measure, Fix it and
+  History were captured at 1440×781 and at 1120×752. The sidebar step
+  highlights, the footer (`Ready when you are · Matrix 1 · FX9 · no signal`),
+  volunteer copy, empty-state cards and the History list all rendered without
+  overlap or clipping in both sizes; the History list scrolls at the compact
+  size. This does **not** verify populated states: the review plot, its
+  dashed goal and dotted predicted lines, the apply/trim/balance dialogs, the
+  recovery card with a real journal, target editing or dragging were not
+  exercised, and nothing was checked with a live console or audio stream.
 - Target-point dragging was compiled but not exercised.
 - No Developer ID-signed or notarised `.app` has been produced or verified. The
   release workflow and packaging script exist, but the signing secrets are not

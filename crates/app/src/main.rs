@@ -6950,4 +6950,102 @@ mod tests {
             "the restore window must close after the RTA is restored: {labels:?}"
         );
     }
+
+    fn test_icon() -> egui::TextureHandle {
+        egui::Context::default().load_texture(
+            "test-icon",
+            egui::ColorImage::from_rgba_unmultiplied([1, 1], &[0, 0, 0, 0]),
+            egui::TextureOptions::LINEAR,
+        )
+    }
+
+    #[test]
+    fn restart_with_a_pending_journal_saves_one_snapshot_and_writes_nothing() {
+        let root = std::env::temp_dir().join(format!(
+            "wing-autoeq-restart-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let storage = Storage::open(&root).expect("temp storage");
+        let mut before = GeqState::default();
+        before.gains_db[5] = -3.5;
+        let mut proposed = before.clone();
+        proposed.gains_db[5] = -6.0;
+        let pending = PendingApply::new(
+            2,
+            before.clone(),
+            proposed,
+            Some(Destination::new(StripKind::Bus, 1)),
+            InsertPoint::Post,
+            "Before AutoEQ apply",
+        );
+        storage.save_pending_apply(&pending).expect("journal");
+
+        // A fresh launch finds the journal left by a killed apply.
+        let (wing, commands) = WingService::recording();
+        let app = AutoEqApp::base(
+            Some(storage),
+            AppSettings::default(),
+            false,
+            None,
+            AudioService::disconnected(),
+            wing,
+            test_icon(),
+        );
+        assert!(
+            app.pending_apply_recovery.is_none(),
+            "the journal was settled at startup"
+        );
+        let (message, is_error) = app.toast.clone().expect("startup message");
+        assert!(!is_error, "{message}");
+        assert!(message.contains("recovery snapshot"), "{message}");
+        assert!(
+            commands.try_recv().is_err(),
+            "startup must not send a console command"
+        );
+
+        let reopened = Storage::open(&root).expect("reopened storage");
+        let snapshots = reopened.list_snapshots().expect("history");
+        assert_eq!(snapshots.len(), 1);
+        assert_eq!(snapshots[0].state.gains_db[5], before.gains_db[5]);
+        assert!(snapshots[0].note.starts_with("Recovery:"));
+        assert!(reopened.load_pending_apply().unwrap().is_none());
+
+        // A second launch must not duplicate the recovery snapshot.
+        let (wing, _commands) = WingService::recording();
+        let _second = AutoEqApp::base(
+            Some(reopened),
+            AppSettings::default(),
+            false,
+            None,
+            AudioService::disconnected(),
+            wing,
+            test_icon(),
+        );
+        let after_restart = Storage::open(&root).expect("reopened storage");
+        assert_eq!(after_restart.list_snapshots().unwrap().len(), 1);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn an_apply_with_no_reply_is_reported_as_unknown_and_stays_open() {
+        let mut app = test_app();
+        app.awaiting_apply = true;
+        app.apply_started = Some(Instant::now() - Duration::from_secs(91));
+
+        app.enforce_apply_timeout();
+
+        assert!(app.apply_timeout_reported);
+        assert!(
+            app.awaiting_apply,
+            "the transaction stays open while a write may still be in flight"
+        );
+        let (message, is_error) = app.toast.clone().expect("warning toast");
+        assert!(is_error);
+        assert!(message.contains("outcome is unknown"), "{message}");
+        // The warning is reported once; later frames do not repeat it.
+        app.enforce_apply_timeout();
+        assert!(app.awaiting_apply);
+    }
 }

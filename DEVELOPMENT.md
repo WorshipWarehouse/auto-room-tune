@@ -23,7 +23,7 @@ cargo fmt --all -- --check     clean
 cargo clippy --locked --workspace --all-targets -- -D warnings
                                exit 0
 cargo test --locked --workspace --all-targets
-                               229 passed, 0 failed
+                               233 passed, 0 failed
 cargo run -p wing-autoeq -- --selftest
   audio DSP: OK; optimizer: 1.47 dB improvement
   PASS
@@ -32,8 +32,8 @@ cargo build --locked --workspace --release
 scripts/package_macos.sh       success (ad-hoc, codesign verify passed)
 ```
 
-Test breakdown: app 84, audio-engine 7 unit + 3 C++ parity, geq 11,
-measurement 37, optimizer 26, storage 20, target-curves 8, wing-controller 33
+Test breakdown: app 86, audio-engine 7 unit + 3 C++ parity, geq 11,
+measurement 37, optimizer 26, storage 20, target-curves 8, wing-controller 35
 (mock console).
 The app suite covers the measurement routing binding, apply-versus-restore
 completion semantics, WING USB device detection, permission-state mapping and

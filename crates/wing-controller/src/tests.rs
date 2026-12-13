@@ -533,6 +533,71 @@ fn rollback_failure_is_reported_instead_of_a_clean_restore() {
 }
 
 #[test]
+fn a_delayed_write_reply_is_reported_and_the_band_is_restored() {
+    let mut c = controller();
+    c.set_writes_enabled(true);
+    let expected = c.read_geq(1).unwrap();
+    let late = c.transport_mut().band_id(1, 4);
+    // The console stores the value but the acknowledgement misses the
+    // transport window. The transaction must not be reported as a success,
+    // and the band that was already written must be put back.
+    c.transport_mut().delay_write_reply_for(late);
+    let err = c
+        .apply_geq_verified(
+            1,
+            &expected,
+            &proposal(&[(4, 3.0)]),
+            Destination::new(StripKind::Channel, 1),
+            InsertPoint::Post,
+        )
+        .unwrap_err();
+    match err {
+        WingError::WriteFailed {
+            message, rollback, ..
+        } => {
+            assert!(message.contains("did not answer in time"), "{message}");
+            assert!(rollback.contains("restored"), "{rollback}");
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+    assert_eq!(c.read_geq(1).unwrap().gains_db[4], 0.0);
+}
+
+#[test]
+fn a_disconnect_during_the_apply_is_reported_as_not_restored() {
+    let mut c = controller();
+    c.set_writes_enabled(true);
+    let expected = c.read_geq(1).unwrap();
+    // One band is written, then the link drops. The read-back and the
+    // rollback cannot reach the console, so the operator must be told the
+    // console is not restored.
+    c.transport_mut().disconnect_after_writes(1);
+    let err = c
+        .apply_geq_verified(
+            1,
+            &expected,
+            &proposal(&[(2, 2.0), (3, 2.0)]),
+            Destination::new(StripKind::Channel, 1),
+            InsertPoint::Post,
+        )
+        .unwrap_err();
+    match err {
+        WingError::WriteFailed {
+            message, rollback, ..
+        } => {
+            assert!(message.contains("disconnected"), "{message}");
+            assert!(rollback.contains("FAILED"), "{rollback}");
+            assert!(
+                rollback.contains("could not restore"),
+                "the failure is described, not reported as a clean restore: {rollback}"
+            );
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+    assert!(c.read_geq(1).is_err(), "the link stays down");
+}
+
+#[test]
 fn a_geq_model_without_band_nodes_is_refused() {
     let mut c = controller();
     c.set_writes_enabled(true);

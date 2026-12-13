@@ -29,6 +29,13 @@ pub struct MockTransport {
     /// Refuse every write to this id. Used to force a rollback failure after an
     /// earlier band was already written.
     fail_writes_for: Option<i32>,
+    /// Apply the next write to this id, then report a timeout instead of the
+    /// acknowledgement: a reply that arrives after the transport window.
+    delayed_write_reply_for: Option<i32>,
+    /// Drop the console link after this many further writes, so the read-back
+    /// and the rollback fail as they would on a socket that died mid-apply.
+    writes_before_disconnect: Option<usize>,
+    link_lost: bool,
     scanned: Vec<DiscoveredConsole>,
 }
 
@@ -52,6 +59,9 @@ impl MockTransport {
             fail_after_write: None,
             pending_readback_failure: None,
             fail_writes_for: None,
+            delayed_write_reply_for: None,
+            writes_before_disconnect: None,
+            link_lost: false,
             scanned: Vec::new(),
         }
     }
@@ -361,6 +371,37 @@ impl MockTransport {
     fn write_refused(&self, id: i32) -> bool {
         self.fail_writes_for == Some(id)
     }
+
+    /// The console takes the next write to `id` but its acknowledgement does
+    /// not arrive before the transport gives up.
+    pub fn delay_write_reply_for(&mut self, id: i32) {
+        self.delayed_write_reply_for = Some(id);
+    }
+
+    /// Keep the link for `writes` more writes, then drop it. The next read or
+    /// write fails the way a live session fails when the socket closes.
+    pub fn disconnect_after_writes(&mut self, writes: usize) {
+        self.writes_before_disconnect = Some(writes);
+    }
+
+    fn link_error(&self) -> Result<(), WingError> {
+        if self.link_lost {
+            return Err(WingError::Transport("console disconnected".into()));
+        }
+        Ok(())
+    }
+
+    fn count_write(&mut self) {
+        let Some(remaining) = self.writes_before_disconnect else {
+            return;
+        };
+        if remaining <= 1 {
+            self.link_lost = true;
+            self.writes_before_disconnect = None;
+        } else {
+            self.writes_before_disconnect = Some(remaining - 1);
+        }
+    }
 }
 
 impl WingTransport for MockTransport {
@@ -393,10 +434,12 @@ impl WingTransport for MockTransport {
     }
 
     fn read_children(&mut self, parent_id: i32) -> Result<Vec<NodeDefInfo>, WingError> {
+        self.link_error()?;
         Ok(self.children.get(&parent_id).cloned().unwrap_or_default())
     }
 
     fn read_value(&mut self, id: i32) -> Result<NodeValue, WingError> {
+        self.link_error()?;
         if self.pending_readback_failure == Some(id) {
             self.pending_readback_failure = None;
             let value = self
@@ -414,6 +457,7 @@ impl WingTransport for MockTransport {
     }
 
     fn write_float(&mut self, id: i32, value: f64) -> Result<(), WingError> {
+        self.link_error()?;
         if self.write_refused(id) {
             return Err(WingError::Timeout);
         }
@@ -424,10 +468,17 @@ impl WingTransport for MockTransport {
             self.fail_after_write = None;
             self.pending_readback_failure = Some(id);
         }
+        self.count_write();
+        if self.delayed_write_reply_for == Some(id) {
+            self.delayed_write_reply_for = None;
+            // The value was stored; only the reply was late.
+            return Err(WingError::Timeout);
+        }
         Ok(())
     }
 
     fn write_string(&mut self, id: i32, value: &str) -> Result<(), WingError> {
+        self.link_error()?;
         if self.write_refused(id) {
             return Err(WingError::Timeout);
         }
@@ -437,6 +488,7 @@ impl WingTransport for MockTransport {
     }
 
     fn write_int(&mut self, id: i32, value: i32) -> Result<(), WingError> {
+        self.link_error()?;
         if self.write_refused(id) {
             return Err(WingError::Timeout);
         }
