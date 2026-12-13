@@ -108,6 +108,10 @@ pub struct MeasurementSession {
     weight_s: f64,
     level_power: f64,
     level_weight: f64,
+    level_a_power: f64,
+    level_a_weight: f64,
+    level_c_power: f64,
+    level_c_weight: f64,
     blocks: usize,
     stalled_blocks: usize,
     peak: f64,
@@ -134,6 +138,10 @@ impl MeasurementSession {
             weight_s: 0.0,
             level_power: 0.0,
             level_weight: 0.0,
+            level_a_power: 0.0,
+            level_a_weight: 0.0,
+            level_c_power: 0.0,
+            level_c_weight: 0.0,
             blocks: 0,
             stalled_blocks: 0,
             peak: 0.0,
@@ -200,6 +208,19 @@ impl MeasurementSession {
         if level.is_finite() {
             self.level_power += level * dt;
             self.level_weight += dt;
+        }
+        // The analyzer already reports the same block under every weighting, so
+        // A and C cost no extra transform. They are averaged in power exactly
+        // like Z, which keeps them comparable with the unweighted level.
+        let level_a = 10f64.powf(frame.broadband[0] / 10.0);
+        if level_a.is_finite() {
+            self.level_a_power += level_a * dt;
+            self.level_a_weight += dt;
+        }
+        let level_c = 10f64.powf(frame.broadband[2] / 10.0);
+        if level_c.is_finite() {
+            self.level_c_power += level_c * dt;
+            self.level_c_weight += dt;
         }
 
         if frame.hires_instant_db.len() != HIRES_POINTS {
@@ -278,6 +299,8 @@ impl MeasurementSession {
             self.config.normalization_hi_hz,
         );
         let level_dbfs = to_db_from_power(self.level_power / self.level_weight.max(1e-12));
+        let level_dba_dbfs = averaged_level(self.level_a_power, self.level_a_weight);
+        let level_dbc_dbfs = averaged_level(self.level_c_power, self.level_c_weight);
         let stability_db = median(&mut stability_in_band);
         let flatness_db = std_dev(&levels_in_band);
         let spectral_range_db = {
@@ -341,6 +364,8 @@ impl MeasurementSession {
 
         let quality = QualityReport {
             level_dbfs,
+            level_dba_dbfs,
+            level_dbc_dbfs,
             peak: self.peak,
             clipped: self.clipped,
             stability_db,
@@ -374,6 +399,10 @@ impl MeasurementSession {
             calibration: self.calibration,
         })
     }
+}
+
+fn averaged_level(power: f64, weight: f64) -> Option<f64> {
+    (weight > 0.0 && power.is_finite() && power > 0.0).then(|| to_db_from_power(power / weight))
 }
 
 fn mean_between(r: &FrequencyResponse, lo: f64, hi: f64) -> f64 {
@@ -594,6 +623,24 @@ mod tests {
             s.finalize(),
             Err(MeasurementError::TooShort { .. })
         ));
+    }
+
+    #[test]
+    fn a_capture_records_the_a_and_c_weighted_levels() {
+        let cfg = MeasurementConfig {
+            averaging_seconds: 2.0,
+            ..MeasurementConfig::default()
+        };
+        let mut s = MeasurementSession::new(cfg, None, 0).unwrap();
+        for i in 0..40 {
+            let mut frame = frame_with(|_| -30.0, -20.0, i as u64 + 1);
+            frame.broadband = [-38.0, -30.0, -24.0, -20.0];
+            s.push(&frame, 0.05).unwrap();
+        }
+        let r = s.finalize().unwrap();
+        assert!((r.quality.level_dbfs + 20.0).abs() < 1e-6);
+        assert!((r.quality.level_dba_dbfs.unwrap() + 38.0).abs() < 1e-6);
+        assert!((r.quality.level_dbc_dbfs.unwrap() + 24.0).abs() < 1e-6);
     }
 
     #[test]

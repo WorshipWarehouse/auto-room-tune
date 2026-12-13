@@ -3009,6 +3009,7 @@ impl AutoEqApp {
                 let confirming = self.center_match.awaiting_confirmation;
                 match result {
                     Ok(balance) => {
+                        let balance = *balance;
                         // The worker restored the console RTA in its cleanup.
                         self.center_rta_before = None;
                         self.center_gain_before = None;
@@ -3083,8 +3084,19 @@ impl AutoEqApp {
                             .input_gain_db
                             .map(|gain| format!(" Mic preamp: {gain:+.1} dB."))
                             .unwrap_or_default();
+                        let noise_note = match (
+                            balance.noise_floor_db,
+                            balance.left_snr_db,
+                            balance.right_snr_db,
+                        ) {
+                            (Some(floor), Some(left), Some(right)) => format!(
+                                " Room noise {floor:.1} dBFS; left sits {left:.1} dB above it and \
+                                 right {right:.1} dB, so the difference is noise-corrected."
+                            ),
+                            _ => String::new(),
+                        };
                         self.balance_result = Some(balance);
-                        self.ok(format!("{message}{gain_note}"));
+                        self.ok(format!("{message}{gain_note}{noise_note}"));
                     }
                     Err(e) => {
                         if confirming {
@@ -3103,6 +3115,24 @@ impl AutoEqApp {
             WingEvent::GeqTrimApplied { side, result } => {
                 let plan = self.center_match.pending_trim.take();
                 self.wing.send(WingCommand::EnableWrites(false));
+                // The journal exists only for the duration of this write, so
+                // settle it on both endings. A failed trim keeps it visible in
+                // the Start recovery card instead of disappearing.
+                let mut journal_clear_error = None;
+                if let Some(storage) = &self.storage {
+                    if result.is_ok() {
+                        if let Err(e) = storage.clear_pending_apply() {
+                            journal_clear_error = Some(format!(
+                                "The trim write succeeded, but the transaction journal could not \
+                                 be cleared: {e}. Do not start another write; restart to create a \
+                                 reviewed recovery snapshot."
+                            ));
+                        }
+                    }
+                }
+                if result.is_err() {
+                    self.refresh_pending_recovery();
+                }
                 match result {
                     Ok(state) => {
                         let Some(plan) = plan.filter(|plan| plan.side == side) else {
@@ -3139,12 +3169,17 @@ impl AutoEqApp {
                         // console change; the pre-trim snapshot is the undo point.
                         self.last_receipt = None;
                         self.center_match.trim_applied(plan.clone());
-                        self.ok(format!(
-                            "{} trim written at {:+.2} dB. Run the confirmation sweep to check \
-                             level and response.",
-                            side.label(),
-                            plan.new_trim_db
-                        ));
+                        match journal_clear_error {
+                            // Never hide an unresolved journal behind a success
+                            // message: it blocks every later write.
+                            Some(e) => self.error(e),
+                            None => self.ok(format!(
+                                "{} trim written at {:+.2} dB. Run the confirmation sweep to \
+                                 check level and response.",
+                                side.label(),
+                                plan.new_trim_db
+                            )),
+                        }
                     }
                     Err(e) => {
                         self.center_match.trim_failed();
@@ -3193,8 +3228,8 @@ impl AutoEqApp {
                     self.wing.send(WingCommand::EnableWrites(false));
                     return;
                 }
-                self.geq_current = Some(geq.clone());
-                self.measurement_geq = Some(geq);
+                self.geq_current = Some((*geq).clone());
+                self.measurement_geq = Some(*geq);
                 self.geq_slot = Some(slot);
                 self.routed_channels = routed_channels;
                 self.osc_started = false; // the floor starts it
@@ -3685,6 +3720,22 @@ impl AutoEqApp {
         ) {
             return;
         }
+        // A trim is a console write like any other. Journal it before it is
+        // sent so a crash or a lost process leaves the pre-trim bands and trim
+        // recoverable, exactly like a full correction.
+        let mut proposed = plan.expected_geq.clone();
+        proposed.trim_db = plan.new_trim_db;
+        if !self.record_pending_write(
+            plan.slot,
+            &plan.expected_geq,
+            &proposed,
+            plan.destination,
+            plan.point,
+            &note,
+        ) {
+            return;
+        }
+
         self.center_match
             .queue_trim(self.balance_result.clone(), plan.clone());
         self.ensure_writes();
@@ -4042,7 +4093,12 @@ impl AutoEqApp {
             .map(|r| r.phase.running())
             .unwrap_or(false)
         {
+            // The automatic run owns its cleanup, including the deferred case
+            // where a GEQ write is still in flight. Falling through here would
+            // restore the RTA and preamp while bands are still being written,
+            // which is exactly the false-safety Stop this app must not offer.
             self.stop_auto_tune();
+            return;
         }
         if self.noise_floor_capturing() {
             self.measure_state = MeasureState::Idle;
@@ -5254,6 +5310,12 @@ fn rta_spectrum_frame(
         .map(|f| response.gain_at(f))
         .collect::<Vec<_>>();
     let bands = std::array::from_fn(|i| response.gain_at(THIRD_OCTAVE_CENTERS[i]));
+    // The console reports one broadband level whatever the weighting, so the A
+    // and C readings are that level plus each weighting's offset across these
+    // bands. Without the offset the conversion would label one number as A, C
+    // and Z, and every dBA/dBC reading would simply repeat the Z level.
+    let a_offset = audio_engine::weighted_band_offset_db(&frame.bands_db, Weighting::A);
+    let c_offset = audio_engine::weighted_band_offset_db(&frame.bands_db, Weighting::C);
     Some(SpectrumFrame {
         sample_rate: 48_000,
         fft_size: 16_384,
@@ -5263,7 +5325,12 @@ fn rta_spectrum_frame(
         peaks_db: None,
         hires_db: hires.clone(),
         hires_instant_db: hires,
-        broadband: [frame.input_db; 4],
+        broadband: [
+            a_offset.map_or(f64::NAN, |offset| frame.input_db + offset),
+            frame.input_db,
+            c_offset.map_or(f64::NAN, |offset| frame.input_db + offset),
+            frame.input_db,
+        ],
         peak: 10f64.powf(frame.input_db / 20.0),
         rms: 10f64.powf(frame.input_db / 20.0),
         clipped: frame.input_db >= WING_RTA_CLIP_CEILING_DB,
@@ -5417,6 +5484,13 @@ mod tests {
             main_balance_db: 0.0,
             left_bands_db: Vec::new(),
             right_bands_db: Vec::new(),
+            left_dba_db: None,
+            left_dbc_db: None,
+            right_dba_db: None,
+            right_dbc_db: None,
+            noise_floor_db: None,
+            left_snr_db: None,
+            right_snr_db: None,
             left_geq: None,
             right_geq: None,
             left_binding: None,
@@ -5725,7 +5799,16 @@ mod tests {
         assert_eq!(spectrum.hires_db.len(), hires_frequencies().len());
         assert!(spectrum.bands_db.iter().all(|db| db.is_finite()));
         assert!(spectrum.hires_db.iter().all(|db| db.is_finite()));
-        assert!((spectrum.broadband[0] + 24.0).abs() < 1e-9);
+        // A and C are the console's broadband level plus each weighting's
+        // offset across these bands; only B and Z are the raw level. The offset
+        // may be negative or positive depending on where the energy sits, but
+        // it must not simply repeat the level.
+        assert!((spectrum.broadband[1] + 24.0).abs() < 1e-9);
+        assert!((spectrum.broadband[3] + 24.0).abs() < 1e-9);
+        assert!(spectrum.broadband[0].is_finite());
+        assert!(spectrum.broadband[2].is_finite());
+        assert!((spectrum.broadband[0] - spectrum.broadband[3]).abs() > 1e-6);
+        assert!((spectrum.broadband[2] - spectrum.broadband[3]).abs() > 1e-6);
         assert!(!spectrum.clipped);
     }
 
@@ -5896,7 +5979,7 @@ mod tests {
     fn measurement_prepared(rta: Option<RtaConfig>) -> WingEvent {
         WingEvent::MeasurementPrepared {
             slot: 2,
-            geq: GeqState::default(),
+            geq: Box::new(GeqState::default()),
             oscillator: OscillatorState {
                 index: 1,
                 mode: "PINK".into(),
@@ -6453,7 +6536,7 @@ mod tests {
         assert!(matches!(app.measure_state, MeasureState::Starting));
         app.on_wing_event(WingEvent::MeasurementPrepared {
             slot: 2,
-            geq: GeqState::default(),
+            geq: Box::new(GeqState::default()),
             oscillator: OscillatorState {
                 index: 1,
                 mode: "PINK".into(),
@@ -6470,6 +6553,187 @@ mod tests {
         assert!(
             matches!(app.measure_state, MeasureState::AwaitingSignal { .. }),
             "a valid opening floor is reused instead of cutting the tone again"
+        );
+    }
+
+    #[test]
+    fn the_automatic_gain_step_opens_the_write_gate() {
+        let (wing, commands) = WingService::recording();
+        let mut app = test_app_with_wing(wing);
+        app.settings.measurement_source = MeasurementSource::WingNetwork;
+        app.rta_frame = Some(rta_band_frame(1));
+        app.rta_last_seen = Some(Instant::now());
+        app.begin_auto_tune();
+        let run_id = app.auto_run.as_ref().expect("automatic run").id;
+        let previous = OscillatorState {
+            index: 1,
+            mode: "PINK".into(),
+            frequency_hz: 1_000.0,
+            level_db: -20.0,
+            muted: true,
+            channel_mode: "MAIN".into(),
+        };
+        app.on_wing_event(WingEvent::AutoPrepared {
+            run_id,
+            result: Ok((measurement_rta(), measurement_rta(), -10.0, previous)),
+        });
+        app.rta_frame = Some(floor_rta_frame(1));
+        app.rta_last_seen = Some(Instant::now());
+        for seq in 1..=50u64 {
+            app.on_rta_frame(floor_rta_frame(seq));
+            if !matches!(app.measure_state, MeasureState::PreFloorCapturing { .. }) {
+                break;
+            }
+        }
+        let _: Vec<_> = commands.try_iter().collect();
+        // Starting the tone after the floor closed the write gate; the gain
+        // phase runs after that, so its preamp step has to open it again or the
+        // worker answers "writes are disabled" and the run aborts.
+        app.auto_run.as_mut().expect("automatic run").settle_until = None;
+        app.rta_frame = Some(floor_rta_frame(60));
+        app.rta_last_seen = Some(Instant::now());
+
+        app.tick_auto_tune();
+
+        let sent: Vec<_> = commands.try_iter().collect();
+        let gain_at = sent
+            .iter()
+            .position(|command| matches!(command, WingCommand::SetInputGain { .. }))
+            .expect("the gain phase steps the preamp");
+        assert!(
+            matches!(sent[gain_at - 1], WingCommand::EnableWrites(true)),
+            "the gain step opens the write gate"
+        );
+        assert!(
+            matches!(sent[gain_at + 1], WingCommand::EnableWrites(false)),
+            "the gain step closes the write gate again"
+        );
+    }
+
+    #[test]
+    fn the_shared_stop_button_does_not_restore_the_console_during_a_write() {
+        let (wing, commands) = WingService::recording();
+        let mut app = test_app_with_wing(wing);
+        app.settings.measurement_source = MeasurementSource::WingNetwork;
+        app.rta_frame = Some(rta_band_frame(1));
+        app.rta_last_seen = Some(Instant::now());
+        app.begin_auto_tune();
+        if let Some(run) = app.auto_run.as_mut() {
+            run.phase = auto_tune::AutoPhase::Apply;
+            run.rta_original = Some(measurement_rta());
+            run.gain_before = Some(-10.0);
+        }
+        app.awaiting_apply = true;
+        let _: Vec<_> = commands.try_iter().collect();
+
+        // Stop on the shared status bar while the worker is writing. The test
+        // noise may stop at once, but the RTA, preamp and channel mutes must
+        // stay in place until the verified write event arrives.
+        app.stop_measurement();
+        assert_eq!(
+            app.auto_run.as_ref().map(|run| run.phase),
+            Some(auto_tune::AutoPhase::Apply),
+            "the run stays open while the write is unconfirmed"
+        );
+        let sent: Vec<_> = commands.try_iter().collect();
+        assert!(
+            sent.iter()
+                .any(|command| matches!(command, WingCommand::StopOscillator(_))),
+            "the test noise is muted immediately"
+        );
+        assert!(
+            !sent
+                .iter()
+                .any(|command| matches!(command, WingCommand::RestoreRta(_))),
+            "the RTA must stay pointed at the mic until the write verifies"
+        );
+        assert!(
+            !sent
+                .iter()
+                .any(|command| matches!(command, WingCommand::RestoreAutoState { .. })),
+            "the preamp restore must wait for the verified write"
+        );
+        assert!(
+            !sent
+                .iter()
+                .any(|command| matches!(command, WingCommand::RestoreIsolation)),
+            "channel mutes must stay in place while the write is open"
+        );
+        assert!(
+            !sent
+                .iter()
+                .any(|command| matches!(command, WingCommand::SetInputGain { .. })),
+            "the preamp must not move during an open write"
+        );
+    }
+
+    #[test]
+    fn stopping_during_preparation_still_restores_the_console() {
+        let (wing, commands) = WingService::recording();
+        let mut app = test_app_with_wing(wing);
+        app.settings.measurement_source = MeasurementSource::WingNetwork;
+        app.rta_frame = Some(rta_band_frame(1));
+        app.rta_last_seen = Some(Instant::now());
+        app.begin_auto_tune();
+        let run_id = app.auto_run.as_ref().expect("automatic run").id;
+        assert_eq!(
+            app.auto_run.as_ref().map(|run| run.phase),
+            Some(auto_tune::AutoPhase::Preparing)
+        );
+
+        // Stop arrives while the worker is still pointing the RTA, isolating
+        // the console and configuring the oscillator. Nothing has been
+        // measured, so the run is cancelled at once.
+        app.stop_auto_tune();
+        assert!(!app.auto_run.as_ref().expect("run").phase.running());
+        assert!(!app.measure_state.active());
+
+        // The late preparation reply must undo what the worker changed, not
+        // attach it to a cancelled run.
+        app.on_wing_event(WingEvent::AutoPrepared {
+            run_id,
+            result: Ok((
+                RtaConfig {
+                    source: 7,
+                    tap: "IN".into(),
+                    detector: "SLOW".into(),
+                    auto_gain: 1,
+                    decay: "FAST".into(),
+                },
+                measurement_rta(),
+                -10.0,
+                OscillatorState {
+                    index: 1,
+                    mode: "PINK".into(),
+                    frequency_hz: 1_000.0,
+                    level_db: -20.0,
+                    muted: true,
+                    channel_mode: "MAIN".into(),
+                },
+            )),
+        });
+
+        assert!(!app.measure_state.active());
+        let sent: Vec<_> = commands.try_iter().collect();
+        assert!(
+            sent.iter()
+                .any(|command| matches!(command, WingCommand::RestoreRta(_))),
+            "the console RTA is restored after a cancelled preparation"
+        );
+        assert!(
+            sent.iter()
+                .any(|command| matches!(command, WingCommand::RestoreIsolation)),
+            "the channels muted for the cancelled run are restored"
+        );
+        assert!(
+            sent.iter()
+                .any(|command| matches!(command, WingCommand::StopOscillator(_))),
+            "the test noise is muted"
+        );
+        assert!(
+            sent.iter()
+                .any(|command| matches!(command, WingCommand::EnableWrites(false))),
+            "the write gate is closed"
         );
     }
 
@@ -6685,5 +6949,103 @@ mod tests {
             matches!(last_three[2], WingCommand::EnableWrites(false)),
             "the restore window must close after the RTA is restored: {labels:?}"
         );
+    }
+
+    fn test_icon() -> egui::TextureHandle {
+        egui::Context::default().load_texture(
+            "test-icon",
+            egui::ColorImage::from_rgba_unmultiplied([1, 1], &[0, 0, 0, 0]),
+            egui::TextureOptions::LINEAR,
+        )
+    }
+
+    #[test]
+    fn restart_with_a_pending_journal_saves_one_snapshot_and_writes_nothing() {
+        let root = std::env::temp_dir().join(format!(
+            "wing-autoeq-restart-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let storage = Storage::open(&root).expect("temp storage");
+        let mut before = GeqState::default();
+        before.gains_db[5] = -3.5;
+        let mut proposed = before.clone();
+        proposed.gains_db[5] = -6.0;
+        let pending = PendingApply::new(
+            2,
+            before.clone(),
+            proposed,
+            Some(Destination::new(StripKind::Bus, 1)),
+            InsertPoint::Post,
+            "Before AutoEQ apply",
+        );
+        storage.save_pending_apply(&pending).expect("journal");
+
+        // A fresh launch finds the journal left by a killed apply.
+        let (wing, commands) = WingService::recording();
+        let app = AutoEqApp::base(
+            Some(storage),
+            AppSettings::default(),
+            false,
+            None,
+            AudioService::disconnected(),
+            wing,
+            test_icon(),
+        );
+        assert!(
+            app.pending_apply_recovery.is_none(),
+            "the journal was settled at startup"
+        );
+        let (message, is_error) = app.toast.clone().expect("startup message");
+        assert!(!is_error, "{message}");
+        assert!(message.contains("recovery snapshot"), "{message}");
+        assert!(
+            commands.try_recv().is_err(),
+            "startup must not send a console command"
+        );
+
+        let reopened = Storage::open(&root).expect("reopened storage");
+        let snapshots = reopened.list_snapshots().expect("history");
+        assert_eq!(snapshots.len(), 1);
+        assert_eq!(snapshots[0].state.gains_db[5], before.gains_db[5]);
+        assert!(snapshots[0].note.starts_with("Recovery:"));
+        assert!(reopened.load_pending_apply().unwrap().is_none());
+
+        // A second launch must not duplicate the recovery snapshot.
+        let (wing, _commands) = WingService::recording();
+        let _second = AutoEqApp::base(
+            Some(reopened),
+            AppSettings::default(),
+            false,
+            None,
+            AudioService::disconnected(),
+            wing,
+            test_icon(),
+        );
+        let after_restart = Storage::open(&root).expect("reopened storage");
+        assert_eq!(after_restart.list_snapshots().unwrap().len(), 1);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn an_apply_with_no_reply_is_reported_as_unknown_and_stays_open() {
+        let mut app = test_app();
+        app.awaiting_apply = true;
+        app.apply_started = Some(Instant::now() - Duration::from_secs(91));
+
+        app.enforce_apply_timeout();
+
+        assert!(app.apply_timeout_reported);
+        assert!(
+            app.awaiting_apply,
+            "the transaction stays open while a write may still be in flight"
+        );
+        let (message, is_error) = app.toast.clone().expect("warning toast");
+        assert!(is_error);
+        assert!(message.contains("outcome is unknown"), "{message}");
+        // The warning is reported once; later frames do not repeat it.
+        app.enforce_apply_timeout();
+        assert!(app.awaiting_apply);
     }
 }

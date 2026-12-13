@@ -276,11 +276,29 @@ impl AutoEqApp {
                             .size(15.0),
                     );
                     ui.add_space(6.0);
+                    let current = self
+                        .balance_result
+                        .as_ref()
+                        .map(|result| result.main_balance_db)
+                        .filter(|value| value.is_finite());
+                    if let Some(current) = current {
+                        ui.label(
+                            RichText::new(format!(
+                                "Where it stands now: Main 1 balance {current:+.1} dB. The new \
+                                 value is {balance:+.1} dB."
+                            ))
+                            .size(11.5)
+                            .color(TEXT),
+                        );
+                        ui.add_space(4.0);
+                    }
                     ui.label(
                         RichText::new(format!(
-                            "Main 1 balance will be set to {balance:+.1} dB. This is a console \
-                             write. Negative balance is assumed to attenuate the right side; verify \
-                             the direction on the console before relying on it."
+                            "Main 1 balance will be set to {balance:+.1} dB. The app reads the new \
+                             value back, but it cannot save an undo for this control. Note the \
+                             current value above before you continue. Negative balance is assumed \
+                             to attenuate the right side; verify the direction on the console \
+                             before relying on it."
                         ))
                         .size(11.5)
                         .color(WARN),

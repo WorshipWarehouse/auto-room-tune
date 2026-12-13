@@ -490,10 +490,15 @@ impl AutoEqApp {
                     self.auto_fail("The mic preamp could not reach the target level.".into());
                     return;
                 }
+                // The floor's start_signal_after_floor() closed the write gate
+                // when it started the tone, so this step has to open it for
+                // the verified gain write alone.
+                self.ensure_writes();
                 self.wing.send(WingCommand::SetInputGain {
                     channel: self.settings.mic_channel,
                     gain_db: (gain + 3.0).min(GAIN_MAX_DB),
                 });
+                self.wing.send(WingCommand::EnableWrites(false));
                 if let Some(run) = self.auto_run.as_mut() {
                     run.gain_steps += 1;
                     run.settle_until = Some(Instant::now() + Duration::from_millis(900));
@@ -521,10 +526,12 @@ impl AutoEqApp {
                     self.auto_fail("The mic preamp could not reach the target level.".into());
                     return;
                 }
+                self.ensure_writes();
                 self.wing.send(WingCommand::SetInputGain {
                     channel: self.settings.mic_channel,
                     gain_db: (gain - 3.0).max(GAIN_MIN_DB),
                 });
+                self.wing.send(WingCommand::EnableWrites(false));
                 if let Some(run) = self.auto_run.as_mut() {
                     run.gain_steps += 1;
                     run.settle_until = Some(Instant::now() + Duration::from_millis(900));

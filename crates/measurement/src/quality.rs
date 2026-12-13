@@ -134,7 +134,18 @@ fn format_frequency(frequency_hz: f64) -> String {
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct QualityReport {
+    /// Broadband Z-weighted (unweighted) level, in dBFS.
     pub level_dbfs: f64,
+    /// A-weighted broadband level of the same capture, in dBFS. A-weighted
+    /// level tracks perceived loudness, which makes it the right reading for
+    /// comparing two speakers or seats. Relative, not calibrated SPL: there is
+    /// no absolute reference behind the microphone's dBFS scale.
+    #[serde(default)]
+    pub level_dba_dbfs: Option<f64>,
+    /// C-weighted broadband level of the same capture, in dBFS. Flat through
+    /// the low end, so it shows a bass difference that A-weighting hides.
+    #[serde(default)]
+    pub level_dbc_dbfs: Option<f64>,
     pub peak: f64,
     pub clipped: bool,
     pub stability_db: f64,

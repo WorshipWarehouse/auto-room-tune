@@ -152,15 +152,18 @@ impl AutoEqApp {
                     .collect()
             })
             .unwrap_or_default();
+        // Solid = measured. Dashed = goal. Dotted = model prediction. The
+        // line style carries the same meaning as the colour, so the three
+        // curves stay distinguishable without relying on colour alone.
         let mut series = vec![
             plot::Series::line(&measured, MEASURED_COLOR, "measured"),
-            plot::Series::line(&target_points, TARGET_COLOR, "goal"),
+            plot::Series::dashed(&target_points, TARGET_COLOR, "goal"),
         ];
         if !prediction.is_empty() {
-            series.push(plot::Series::line(
+            series.push(plot::Series::dotted(
                 &prediction,
                 PREDICTED_COLOR,
-                "predicted",
+                "predicted (model)",
             ));
         }
         plot::response_plot(
@@ -186,9 +189,10 @@ impl AutoEqApp {
             ui.separator();
             ui.label(
                 RichText::new(format!(
-                    "{:.1} s · {:.0} dBFS · stability {:.2} dB",
+                    "{:.1} s · {:.0} dBFS{} · stability {:.2} dB",
                     measurement.duration_s,
                     measurement.quality.level_dbfs,
+                    weighted_level_suffix(&measurement.quality),
                     measurement.quality.stability_db
                 ))
                 .size(11.0)
@@ -407,20 +411,20 @@ impl AutoEqApp {
                         ui.label("Max boost");
                         ui.add(
                             egui::DragValue::new(&mut opt.max_boost_db)
-                                .range(0.0..=12.0)
+                                .range(0.0..=15.0)
                                 .suffix(" dB"),
                         );
                         ui.label("Max cut");
                         ui.add(
                             egui::DragValue::new(&mut opt.max_cut_db)
-                                .range(-12.0..=0.0)
+                                .range(-15.0..=0.0)
                                 .suffix(" dB"),
                         );
                         ui.end_row();
                         ui.label("Change / pass");
                         ui.add(
                             egui::DragValue::new(&mut opt.max_change_per_pass_db)
-                                .range(0.25..=12.0)
+                                .range(0.25..=15.0)
                                 .suffix(" dB"),
                         );
                         ui.label("Adjacent limit");
@@ -460,8 +464,9 @@ impl AutoEqApp {
                     });
                 ui.label(
                     RichText::new(
-                        "Defaults: +3 dB boost, −6 dB cut, 2 dB per pass, 1/6-octave smoothing. \
-                         Deep nulls are detected and never boosted.",
+                        "Defaults: the console's whole band range — +15 dB boost, −15 dB cut, \
+                         15 dB per pass — with 1/6-octave smoothing. The PIA 560 clamps to its \
+                         own ±12 dB. Deep nulls are detected and never boosted.",
                     )
                     .size(10.0)
                     .color(MUTED),

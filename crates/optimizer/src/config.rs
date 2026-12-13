@@ -1,7 +1,8 @@
 use serde::{Deserialize, Serialize};
 
-/// Safety limits and solver settings. The defaults are intentionally
-/// conservative; the UI exposes them, and every value is validated before use.
+/// Safety limits and solver settings. The UI exposes them, and every value is
+/// validated before use. The defaults allow a pass to reach the correction the
+/// target curve asks for, but never more than these hard limits.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct OptimizerConfig {
     /// Absolute band gain limits on the console.
@@ -39,9 +40,13 @@ pub struct OptimizerConfig {
 impl Default for OptimizerConfig {
     fn default() -> Self {
         Self {
-            max_boost_db: 3.0,
-            max_cut_db: -6.0,
-            max_change_per_pass_db: 2.0,
+            // The console's own band range: a 31-band GEQ is −15…+15 dB in
+            // 0.25 dB steps, and the PIA 560 is −12…+12, which the GEQ state
+            // clamps on its own. The solver is allowed to use all of it so a
+            // target curve can actually be matched.
+            max_boost_db: 15.0,
+            max_cut_db: -15.0,
+            max_change_per_pass_db: 15.0,
             max_adjacent_delta_db: 3.0,
             smoothing_octaves: 1.0 / 6.0,
             regularization: 0.02,
@@ -61,6 +66,20 @@ impl Default for OptimizerConfig {
 }
 
 impl OptimizerConfig {
+    /// The limit sets the app shipped before it was allowed to use the whole
+    /// console range. A saved settings file still carrying one of them was
+    /// never customised, so loading it moves to the current defaults instead of
+    /// pinning an old ceiling forever.
+    pub fn carries_legacy_defaults(&self) -> bool {
+        const EPSILON: f64 = 1e-9;
+        let shipped = |boost: f64, cut: f64, per_pass: f64| {
+            (self.max_boost_db - boost).abs() < EPSILON
+                && (self.max_cut_db - cut).abs() < EPSILON
+                && (self.max_change_per_pass_db - per_pass).abs() < EPSILON
+        };
+        shipped(3.0, -6.0, 2.0) || shipped(6.0, -12.0, 6.0)
+    }
+
     pub fn validate(&self) -> Result<(), String> {
         if !(self.freq_min > 20.0 && self.freq_max > self.freq_min && self.freq_max <= 20_000.0) {
             return Err("optimisation range must be inside 20 Hz – 20 kHz".into());
@@ -102,13 +121,39 @@ mod tests {
     use super::*;
 
     #[test]
-    fn defaults_are_the_documented_safety_values() {
+    fn defaults_cover_the_whole_console_band_range() {
         let c = OptimizerConfig::default();
-        assert_eq!(c.max_boost_db, 3.0);
-        assert_eq!(c.max_cut_db, -6.0);
-        assert_eq!(c.max_change_per_pass_db, 2.0);
+        assert_eq!(c.max_boost_db, 15.0);
+        assert_eq!(c.max_cut_db, -15.0);
+        assert_eq!(c.max_change_per_pass_db, 15.0);
+        assert!(!c.carries_legacy_defaults());
         assert!((c.smoothing_octaves - 1.0 / 6.0).abs() < 1e-12);
         assert!(c.validate().is_ok());
+    }
+
+    #[test]
+    fn both_previously_shipped_limit_sets_are_recognised() {
+        let first = OptimizerConfig {
+            max_boost_db: 3.0,
+            max_cut_db: -6.0,
+            max_change_per_pass_db: 2.0,
+            ..OptimizerConfig::default()
+        };
+        assert!(first.carries_legacy_defaults());
+        let second = OptimizerConfig {
+            max_boost_db: 6.0,
+            max_cut_db: -12.0,
+            max_change_per_pass_db: 6.0,
+            ..OptimizerConfig::default()
+        };
+        assert!(second.carries_legacy_defaults());
+        let custom = OptimizerConfig {
+            max_boost_db: 6.0,
+            max_cut_db: -12.0,
+            max_change_per_pass_db: 4.0,
+            ..OptimizerConfig::default()
+        };
+        assert!(!custom.carries_legacy_defaults());
     }
 
     #[test]

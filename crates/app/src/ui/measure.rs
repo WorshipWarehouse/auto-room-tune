@@ -5,6 +5,16 @@ use egui::*;
 use std::time::Duration;
 use storage::MeasurementSource;
 
+/// “A / C” weighted levels for the spatial position table.
+fn weighted_pair_label(quality: &QualityReport) -> String {
+    match (quality.level_dba_dbfs, quality.level_dbc_dbfs) {
+        (Some(a), Some(c)) => format!("{a:.1} / {c:.1}"),
+        (Some(a), None) => format!("{a:.1} / —"),
+        (None, Some(c)) => format!("— / {c:.1}"),
+        (None, None) => "—".into(),
+    }
+}
+
 fn position_label(index: usize) -> &'static str {
     match index {
         0 => "center",
@@ -140,17 +150,19 @@ impl AutoEqApp {
                 if !session.capture.positions.is_empty() {
                     ui.add_space(4.0);
                     egui::Grid::new("spatial_positions")
-                        .num_columns(3)
+                        .num_columns(4)
                         .striped(true)
                         .spacing([18.0, 4.0])
                         .show(ui, |ui| {
                             ui.label(RichText::new("Position").size(10.0).color(MUTED));
                             ui.label(RichText::new("Level").size(10.0).color(MUTED));
+                            ui.label(RichText::new("dBA / dBC").size(10.0).color(MUTED));
                             ui.label(RichText::new("Stability").size(10.0).color(MUTED));
                             ui.end_row();
                             for (index, position) in session.capture.positions.iter().enumerate() {
                                 ui.label(format!("{} · {}", index + 1, position_label(index)));
                                 ui.label(format!("{:.1} dBFS", position.quality.level_dbfs));
+                                ui.label(weighted_pair_label(&position.quality));
                                 ui.label(format!("{:.2} dB", position.quality.stability_db));
                                 ui.end_row();
                             }
@@ -586,6 +598,17 @@ impl AutoEqApp {
                 .size(10.0)
                 .color(if self.settings.stereo_pair { ACCENT } else { MUTED }),
             );
+                ui.label(
+                RichText::new(
+                    "Every sweep also listens to the room for one second with the test noise off. \
+                     That noise floor is subtracted from both sides, so the difference below is \
+                     the signal the microphone actually picked up from each speaker. A side that \
+                     barely clears the floor is refused: noise would shrink the difference and \
+                     the trim with it.",
+                )
+                .size(10.0)
+                .color(MUTED),
+            );
                 if self.center_match.pending_trim.is_some() {
                     ui.add_space(6.0);
                     ui.horizontal(|ui| {
@@ -676,11 +699,55 @@ impl AutoEqApp {
                     ui.horizontal_wrapped(|ui| {
                         stat(ui, "Left", format!("{:.1} dB", result.left_db));
                         stat(ui, "Right", format!("{:.1} dB", result.right_db));
-                        stat(ui, "Difference", format!("{difference:+.1} dB",));
+                        stat(
+                            ui,
+                            if result.noise_removed() {
+                                "Difference · noise removed"
+                            } else {
+                                "Difference"
+                            },
+                            format!("{difference:+.1} dB"),
+                        );
                         if let Some(gain) = result.input_gain_db {
                             stat(ui, "Mic gain", format!("{gain:+.1} dB"));
                         }
                     });
+                    match (
+                        result.noise_floor_db,
+                        result.left_snr_db,
+                        result.right_snr_db,
+                    ) {
+                        (Some(floor), Some(left_snr), Some(right_snr)) => {
+                            ui.horizontal_wrapped(|ui| {
+                                stat(ui, "Room noise", format!("{floor:.1} dBFS"));
+                                stat(ui, "Left above noise", format!("{left_snr:.1} dB"));
+                                stat(ui, "Right above noise", format!("{right_snr:.1} dB"));
+                            });
+                        }
+                        _ => {
+                            ui.label(
+                                RichText::new(
+                                    "Noise floor not measured for this sweep; the difference is \
+                                     the raw level, which room noise can understate.",
+                                )
+                                .size(10.0)
+                                .color(WARN),
+                            );
+                        }
+                    }
+                    if let (Some(left_a), Some(right_a)) = (result.left_dba_db, result.right_dba_db)
+                    {
+                        ui.horizontal_wrapped(|ui| {
+                            stat(ui, "Left dBA", format!("{left_a:.1} dB"));
+                            stat(ui, "Right dBA", format!("{right_a:.1} dB"));
+                            stat(ui, "dBA gap", format!("{:+.1} dB", right_a - left_a));
+                            if let (Some(left_c), Some(right_c)) =
+                                (result.left_dbc_db, result.right_dbc_db)
+                            {
+                                stat(ui, "dBC gap", format!("{:+.1} dB", right_c - left_c));
+                            }
+                        });
+                    }
                     if !result.channels.is_empty() {
                         ui.label(
                             RichText::new(format!(
@@ -1331,9 +1398,10 @@ impl AutoEqApp {
                         ui.label(RichText::new(text).size(11.0).color(color));
                         ui.label(
                             RichText::new(format!(
-                                "{:.1} s · {:.0} dBFS · stability {:.2} dB",
+                                "{:.1} s · {:.0} dBFS{} · stability {:.2} dB",
                                 measurement.duration_s,
                                 measurement.quality.level_dbfs,
+                                weighted_level_suffix(&measurement.quality),
                                 measurement.quality.stability_db
                             ))
                             .size(11.0)

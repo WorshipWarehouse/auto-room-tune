@@ -23,6 +23,8 @@ const CURSOR: Color32 = Color32::from_rgb(150, 132, 90);
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum SeriesStyle {
     Line,
+    Dashed,
+    Dotted,
     Area,
     Bars,
 }
@@ -41,6 +43,28 @@ impl<'a> Series<'a> {
             color,
             label,
             style: SeriesStyle::Line,
+        }
+    }
+
+    /// A broken line. Used for the goal curve so a target can never be
+    /// mistaken for something that was measured.
+    pub fn dashed(points: &'a [(f64, f64)], color: Color32, label: &'a str) -> Self {
+        Self {
+            points,
+            color,
+            label,
+            style: SeriesStyle::Dashed,
+        }
+    }
+
+    /// A finely broken line. Used for model predictions, which are never
+    /// measurements.
+    pub fn dotted(points: &'a [(f64, f64)], color: Color32, label: &'a str) -> Self {
+        Self {
+            points,
+            color,
+            label,
+            style: SeriesStyle::Dotted,
         }
     }
 
@@ -212,6 +236,18 @@ pub fn response_plot(
                     clip.add(Shape::line(points, Stroke::new(1.6, s.color)));
                 }
             }
+            SeriesStyle::Dashed => {
+                let points = finite_points(s.points, &x_of, &y_of);
+                if points.len() >= 2 {
+                    dashed_path(&clip, &points, Stroke::new(1.5, s.color), 8.0, 5.0);
+                }
+            }
+            SeriesStyle::Dotted => {
+                let points = finite_points(s.points, &x_of, &y_of);
+                if points.len() >= 2 {
+                    dashed_path(&clip, &points, Stroke::new(1.5, s.color), 2.0, 4.0);
+                }
+            }
             SeriesStyle::Area => {
                 let mut points = Vec::with_capacity(s.points.len());
                 for (f, db) in s.points {
@@ -285,13 +321,23 @@ pub fn response_plot(
             s.color,
         );
         let line_end = x - label_width - 6.0;
-        painter.line_segment(
-            [
-                Pos2::new(line_end - 14.0, rect.top() + 13.0),
-                Pos2::new(line_end, rect.top() + 13.0),
-            ],
-            Stroke::new(2.0, s.color),
-        );
+        let legend = [
+            Pos2::new(line_end - 14.0, rect.top() + 13.0),
+            Pos2::new(line_end, rect.top() + 13.0),
+        ];
+        // The legend repeats the line style: a colour-blind operator, or a
+        // black-and-white screenshot, still reads goal from measured.
+        match s.style {
+            SeriesStyle::Dashed => {
+                dashed_path(&painter, &legend, Stroke::new(2.0, s.color), 4.0, 3.0)
+            }
+            SeriesStyle::Dotted => {
+                dashed_path(&painter, &legend, Stroke::new(2.0, s.color), 1.5, 3.0)
+            }
+            _ => {
+                painter.line_segment(legend, Stroke::new(2.0, s.color));
+            }
+        }
         x = line_end - 22.0;
     }
 
@@ -326,6 +372,53 @@ pub fn response_plot(
         });
 
     hovered
+}
+
+fn finite_points(
+    points: &[(f64, f64)],
+    x_of: &impl Fn(f64) -> f32,
+    y_of: &impl Fn(f64) -> f32,
+) -> Vec<Pos2> {
+    points
+        .iter()
+        .filter(|(f, db)| f.is_finite() && db.is_finite())
+        .map(|(f, db)| Pos2::new(x_of(*f), y_of(*db)))
+        .collect()
+}
+
+/// Draw a polyline as dashes with a fixed on/off pattern, carrying the phase
+/// across vertices so corners do not restart the pattern.
+fn dashed_path(painter: &egui::Painter, points: &[Pos2], stroke: Stroke, dash: f32, gap: f32) {
+    let cycle_len = dash + gap;
+    if cycle_len <= 0.0 {
+        painter.add(Shape::line(points.to_vec(), stroke));
+        return;
+    }
+    let mut phase = 0.0f32;
+    for pair in points.windows(2) {
+        let (a, b) = (pair[0], pair[1]);
+        let length = (b - a).length();
+        if !length.is_finite() || length <= f32::EPSILON {
+            continue;
+        }
+        let direction = (b - a) / length;
+        let mut travelled = 0.0f32;
+        while travelled < length {
+            let in_cycle = phase % cycle_len;
+            let step = (cycle_len - in_cycle).min(length - travelled);
+            if in_cycle < dash {
+                painter.line_segment(
+                    [
+                        a + direction * travelled,
+                        a + direction * (travelled + step),
+                    ],
+                    stroke,
+                );
+            }
+            travelled += step;
+            phase += step;
+        }
+    }
 }
 
 /// Interactive target-curve editor. Points are dragged in log-frequency and

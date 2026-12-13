@@ -319,12 +319,15 @@ pub fn optimize(
         ));
     }
 
-    // A band at the per-pass limit with residual error in the same direction
-    // means another pass can still help.
+    // A band at the per-pass limit with headroom left and residual error in the
+    // same direction means another pass can still help. A band already at the
+    // console's absolute limit cannot move further, so it must not promise one.
     let mut needs_second_pass = false;
     let predicted_at_bands = predict(measured, current, &proposed, model, &BAND_CENTERS_HZ);
     for &i in current.kind.band_indices() {
-        if delta[i].abs() + 1e-9 >= config.max_change_per_pass_db {
+        let has_headroom = proposed.gains_db[i] > config.max_cut_db + 1e-9
+            && proposed.gains_db[i] < config.max_boost_db - 1e-9;
+        if has_headroom && delta[i].abs() + 1e-9 >= config.max_change_per_pass_db {
             let wanted = interp_values(&freqs, &t, BAND_CENTERS_HZ[i]);
             let residual = wanted - predicted_at_bands[i];
             if residual * delta[i] > 0.0 {

@@ -89,9 +89,14 @@ do not leave a write unattended.
   that actually change are written; every band and the output trim are read back
   afterwards.
 - **Stereo center match.** With the speaker-pair workflow on, the app pans the
-  oscillator-fed channels left and right, measures level and response at the
-  center seat, and proposes one per-side GEQ output trim: lower the louder
-  speaker (recommended, no added headroom) or raise the quieter one. The trim is
+  oscillator-fed channels left and right and measures level and response at the
+  center seat. Before the tone starts it captures a second of signal-off room
+  noise through the same input, preamp and RTA; that floor is removed from both
+  sides, so the difference it plans a trim from is the signal the microphone
+  actually picked up from each speaker, and a side that does not clear the floor
+  by the measurement block threshold is refused rather than trimmed. It then
+  proposes one per-side GEQ output trim: lower the louder speaker (recommended,
+  no added headroom) or raise the quieter one. The trim is
   written only after confirmation and a snapshot, then both sides are measured
   again to confirm level and response match. The confirmation only passes when
   both sweeps used the same RTA input, oscillator routing, FX slot, destination
@@ -290,7 +295,8 @@ source is restored when the console reconnects.
 | Mandatory snapshot | The GEQ state is saved before the first write of a run and is available for undo. |
 | Destination verification | The selected bus, insert point and EQ (FX slot or built-in PIA 560) are checked before a measurement is bound to them. |
 | Per-band verification | All active bands (31 for a GEQ, 10 for PIA 560) and the output gain/trim are read back after the write. If a value does not verify, the app attempts to roll back every band and trim value it wrote and reports any failure. |
-| Stale-state protection | A restore re-reads the console and aborts if the GEQ no longer matches the expected state. |
+| Stale-state protection | A restore re-reads the console and aborts if the GEQ no longer matches the expected state. The center-match trim uses the same check. |
+| Durable journal | A GEQ apply, restore or center-match trim is recorded before the first write. If the outcome is unknown, the app offers the before-state as a reviewed recovery snapshot and refuses a new write until it is settled. It never writes on its own. The Main 1 balance has no stored before-state; its dialog shows the current value. |
 | Mute isolation | Before each measurement the app snapshots every input, aux, bus, matrix and main mute it will change, verifies the writes, and restores exactly those states on completion, Stop, failure, disconnect or quit. The reference mic, the oscillator-fed channel(s) and the selected target are never muted. A force-quit during a capture is the one case the app cannot undo; check the WING mutes before the next service. |
 
 ## Measurement sources
@@ -378,11 +384,13 @@ Connect page exposes the same check interactively.
 ## Validation status
 
 **Implemented and tested in software:** the DSP pipeline and C++ parity fixtures,
-GEQ response model, optimizer limits, storage, protocol parsing, power-domain
-multi-position averaging with strict path/RTA context checks, signal-off
-noise-floor capture with worst-band and median SNR, an app-level spatial workflow test
-(start → capture → partial set → remove last → average → Review), and the
-measurement, apply, verify, rollback and restore flows.
+GEQ response model, optimizer limits and repeated-pass behaviour, storage,
+protocol parsing, power-domain multi-position averaging with strict path/RTA
+context checks, signal-off noise-floor capture with worst-band and median SNR,
+an app-level spatial workflow test (start → capture → partial set → remove last
+→ average → Review), and the measurement, apply, verify, rollback, forced
+rollback-failure and restore flows. The pre-write journal covers the GEQ apply,
+restore and the stereo center-match trim.
 
 **Not yet validated on hardware:** the acoustic loop from console to room and
 back, RTA metering and scaling on a real WING, gain staging with a physical

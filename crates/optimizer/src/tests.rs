@@ -106,23 +106,103 @@ fn removes_a_broad_hump_and_improves_the_error() {
 }
 
 #[test]
-fn default_per_pass_limit_is_never_exceeded() {
-    let measured = response(|f| bump(f, 1000.0, 8.0, 0.7));
+fn repeated_passes_reduce_the_error_then_stop_changing_bands() {
+    // The room response the solver sees is the same hump plus the modelled
+    // console GEQ, so a second pass measures what the first pass predicted.
+    let model = GeqModel::default();
+    let freqs = log_grid(20.0, 20_000.0, 260);
+    let room: Vec<f64> = freqs
+        .iter()
+        .map(|f| bump(*f, 100.0, 9.0, 0.5) - bump(*f, 2_500.0, 4.0, 0.6))
+        .collect();
+    let measured = |extra: &[f64]| {
+        FrequencyResponse::new(
+            freqs
+                .iter()
+                .zip(extra.iter())
+                .zip(room.iter())
+                .map(|((f, geq), base)| ResponsePoint {
+                    frequency_hz: *f,
+                    gain_db: base + geq,
+                })
+                .collect(),
+        )
+        .unwrap()
+    };
+    let cfg = OptimizerConfig {
+        max_change_per_pass_db: 4.0,
+        ..OptimizerConfig::default()
+    };
+
+    let pass1 = run(
+        &measured(&vec![0.0; freqs.len()]),
+        &TargetCurve::flat(),
+        &GeqState::default(),
+        &cfg,
+    );
+    assert!(pass1.bands_changed > 0);
+    assert!(pass1.rms_error_after_db < pass1.rms_error_before_db);
+
+    let applied = model.response_db(&pass1.proposed, &freqs);
+    let pass2 = run(
+        &measured(&applied),
+        &TargetCurve::flat(),
+        &pass1.proposed,
+        &cfg,
+    );
+    // The prediction from pass 1 is what the next measurement actually sees.
+    assert!(
+        (pass2.rms_error_before_db - pass1.rms_error_after_db).abs() < 0.5,
+        "predicted {:.2} dB, measured {:.2} dB",
+        pass1.rms_error_after_db,
+        pass2.rms_error_before_db
+    );
+    assert!(
+        pass2.rms_error_after_db <= pass2.rms_error_before_db + 1e-9,
+        "a second pass must not make the error worse"
+    );
+    assert!(
+        pass2.bands_changed < pass1.bands_changed,
+        "pass 1 moved {} bands, pass 2 moved {}",
+        pass1.bands_changed,
+        pass2.bands_changed
+    );
+}
+
+#[test]
+fn the_default_pass_can_move_past_the_old_six_decibel_ceiling() {
+    let measured = response(|f| bump(f, 1000.0, 20.0, 0.7));
     let cfg = OptimizerConfig::default();
     let p = run(&measured, &TargetCurve::flat(), &GeqState::default(), &cfg);
     for d in p.delta_db {
         assert!(d.abs() <= cfg.max_change_per_pass_db + 1e-9, "delta {d}");
     }
     assert!(
-        p.needs_second_pass,
-        "a large correction should ask for another pass"
+        p.proposed.gains_db.iter().any(|g| *g < -6.0),
+        "a large hump should be cut harder than the old 6 dB ceiling: {:?}",
+        p.proposed.gains_db
     );
+}
+
+#[test]
+fn a_band_at_the_cut_limit_does_not_promise_another_pass() {
+    let measured = response(|f| bump(f, 1000.0, 20.0, 0.7));
+    let cfg = OptimizerConfig {
+        max_cut_db: -6.0,
+        max_change_per_pass_db: 6.0,
+        ..OptimizerConfig::default()
+    };
+    let p = run(&measured, &TargetCurve::flat(), &GeqState::default(), &cfg);
+    // 1 kHz is band 17 and needs more cut than the limit allows.
+    assert!((p.proposed.gains_db[17] - cfg.max_cut_db).abs() < 1e-9);
+    assert!(!p.needs_second_pass);
 }
 
 #[test]
 fn boost_limit_caps_the_proposal() {
     let measured = response(|f| -bump(f, 2000.0, 9.0, 0.8));
     let cfg = OptimizerConfig {
+        max_boost_db: 3.0,
         max_change_per_pass_db: 9.0,
         ..OptimizerConfig::default()
     };
@@ -131,7 +211,7 @@ fn boost_limit_caps_the_proposal() {
         .iter()
         .position(|&f| (f - 2000.0).abs() < 1.0)
         .unwrap();
-    assert!(p.proposed.gains_db[b] <= 3.0 + 1e-9);
+    assert!(p.proposed.gains_db[b] <= cfg.max_boost_db + 1e-9);
     assert!(p.proposed.gains_db[b] > 1.0);
     assert!(p.warnings.iter().any(|w| w.contains("boost limit")));
 }
@@ -331,17 +411,15 @@ fn null_cap_never_forces_a_multi_pass_jump() {
 #[test]
 fn max_boost_reports_movement_not_absolute_band_value() {
     let measured = response(|f| -bump(f, 100.0, 5.0, 0.5));
+    let cfg = OptimizerConfig::default();
     let mut current = GeqState::default();
-    // Start every band at +2 dB. Any legal move toward +3 dB is therefore
-    // only +1 dB of movement, while the absolute value is 3 dB.
-    current.gains_db.fill(2.0);
-    let cfg = OptimizerConfig {
-        max_change_per_pass_db: 6.0,
-        ..OptimizerConfig::default()
-    };
+    // Sit every band at the boost ceiling: no legal upward move exists, so the
+    // reported boost must be the movement (zero), not the absolute +6 dB the
+    // bands happen to carry.
+    current.gains_db.fill(cfg.max_boost_db);
     let p = run(&measured, &TargetCurve::flat(), &current, &cfg);
     assert!(
-        p.max_boost_used_db <= 1.0 + 1e-9,
+        p.max_boost_used_db <= 1e-9,
         "reported absolute boost instead of movement: {}",
         p.max_boost_used_db
     );
