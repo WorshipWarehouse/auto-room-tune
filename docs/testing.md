@@ -88,10 +88,12 @@ live connectivity.
   highlights, the footer (`Ready when you are · Matrix 1 · FX9 · no signal`),
   volunteer copy, empty-state cards and the History list all rendered without
   overlap or clipping in both sizes; the History list scrolls at the compact
-  size. This does **not** verify populated states: the review plot, its
-  dashed goal and dotted predicted lines, the apply/trim/balance dialogs, the
-  recovery card with a real journal, target editing or dragging were not
-  exercised, and nothing was checked with a live console or audio stream.
+  size. A saved measurement was opened in Review at both sizes with a generated
+  correction, so the three line styles were seen: measured solid, goal
+  long-dashed, predicted finely broken (see `docs/screenshots/review-*.png`).
+  This does **not** verify the apply/trim/balance dialogs, the recovery card
+  with a real journal, target editing or dragging, and nothing was checked with
+  a live console or audio stream.
 - Target-point dragging was compiled but not exercised.
 - No Developer ID-signed or notarised `.app` has been produced or verified. The
   release workflow and packaging script exist, but the signing secrets are not

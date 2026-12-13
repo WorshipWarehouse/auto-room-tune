@@ -129,10 +129,27 @@ front and Start, Connect, Measure, Fix it and History were captured and reviewed
 at 1440×781 and 1120×752 with no console connected. Step highlights, the
 footer summary (`Matrix 1 · FX9`, `no signal`), volunteer copy, empty-state cards
 and the History list laid out without overlap at both sizes; the History list
-scrolls at the compact size. Populated review plots (including the dashed goal
-and dotted predicted lines), dialogs and the recovery card were **not** visible
-in this pass, so their layout remains unverified. No live console or audio
-stream was present.
+scrolls at the compact size. No live console or audio stream was present.
+
+A saved measurement was then opened through History → Review at both sizes and
+the plot was checked with a generated correction: measured is the solid white
+line, goal is the long-dashed yellow line (8 pt dash, 5 pt gap) and predicted
+is the finely broken green line (2 pt dash, 4 pt gap). At 1120×752 the three
+legend entries (`measured`, `goal`, `predicted (model)`) still fit inside the
+plot title bar without overlap. The predicted line reads as a fine dash rather
+than round dots at a 1.5 pt width; it stays distinguishable from the goal's
+long dash, but “dotted” in the docs is stronger than what the screen shows.
+Evidence: `docs/screenshots/review-1440.png`, `docs/screenshots/review-1120.png`.
+Two limits of that capture: a correction is generated only when the saved
+measurement's recorded FX slot, destination and insert point match the saved
+selection, so the newest saved measurement (recorded on FX10/Matrix 2 while the
+settings held FX9/Matrix 1) was refused with the binding error; the capture ran
+against a copy of the data directory whose selection matched, so the recorded
+files were not edited. History timestamps render in UTC (`fmt_date`), which on
+this Mac (EST) reads 5 hours ahead of the local clock.
+
+Dialogs and the recovery card were not visible in this pass, so their layout
+remains unverified.
 
 The packaged `outputs/WING AutoEQ.app` is rebuilt from the same source with the
 new app icon, RTA-context and noise-floor changes, and relaunched; its usage
